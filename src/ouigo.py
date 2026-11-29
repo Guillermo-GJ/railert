@@ -138,13 +138,17 @@ class _BrowserWorker:
     (Playwright objects can only be used from the thread that created them)."""
 
     def __init__(self):
-        self._jobs: "queue.Queue[Tuple[str, Future]]" = queue.Queue()
+        self._jobs: "queue.Queue[Tuple[Optional[str], Future]]" = queue.Queue()
         self._thread: Optional[threading.Thread] = None
         self._start_lock = threading.Lock()
         self.loads = 0  # pages loaded by the current browser
         self.launches = 0  # browsers started since the bot started
 
-    def submit(self, url: str) -> Future:
+    def warm_up(self) -> None:
+        """Start the browser now, so the next search doesn't wait for it."""
+        self.submit(None)
+
+    def submit(self, url: Optional[str]) -> Future:
         with self._start_lock:
             if self._thread is None or not self._thread.is_alive():
                 self._thread = threading.Thread(target=self._run, name="ouigo-browser",
@@ -182,6 +186,9 @@ class _BrowserWorker:
                 if page is None:
                     playwright, browser, page = _open_browser()
                     self.launches += 1
+                if url is None:  # just warming up
+                    future.set_result("")
+                    continue
                 gap = MIN_GAP_S - (time.monotonic() - last_load)
                 if gap > 0:
                     time.sleep(gap)
@@ -266,6 +273,15 @@ def _load_search_page(page, url: str) -> str:
 
 
 _worker = _BrowserWorker()
+
+
+def warm_up() -> None:
+    """Open the browser in the background (e.g. while the user picks a day), if it's closed."""
+    try:
+        from playwright.sync_api import sync_playwright  # noqa: F401
+    except ImportError:
+        return
+    _worker.warm_up()
 _cache: Dict[Tuple[str, str, str], Tuple[float, str]] = {}
 _in_flight: Dict[Tuple[str, str, str], Future] = {}
 _cache_lock = threading.RLock()  # the callback may run while we hold it

@@ -27,7 +27,8 @@ from errors import InvalidDWRToken, InvalidTrainRideFilter
 from messages import user_messages as msg, get_tickets_message
 from models import TrainRideFilter, StationRecord
 import ouigo
-from trains import TrainSearch, filter_rides, iryo_link
+from scraper import Scraper
+from trains import ALL_OPERATORS, TrainSearch, filter_rides, iryo_link
 from validators import validate_station, validate_date, validate_float
 
 
@@ -35,6 +36,7 @@ class SearchStates(StatesGroup):
     """SearchStates is a class that defines the different states for the search process."""
     origin = State()
     destination = State()
+    operators = State()
     departure_date = State()
     departure_time = State()
     exact_time = State()
@@ -132,6 +134,9 @@ def describe_search(ctx: Dict[str, Any]) -> str:
             f"{ctx['departure_date'].strftime('%d/%m/%Y %H:%M')}")
     if ctx.get("exact_time"):
         text += " (solo ese tren)"
+    operators = set(ctx.get("operators") or ALL_OPERATORS)
+    if operators != set(ALL_OPERATORS) and ouigo.serves_route(ctx["origin"], ctx["destination"]):
+        text += " (solo Renfe)" if operators == {"RENFE"} else " (solo Ouigo)"
     if ctx.get("return_date"):
         text += f", vuelta {ctx['return_date'].strftime('%d/%m/%Y %H:%M')}"
     return text
@@ -370,11 +375,42 @@ async def destination_get(message: Message, state: StateContext):
     if not destination:
         await send_station_error(message.chat.id, destination)
     else:
+        await state.add_data(destination=destination.station, operators=list(ALL_OPERATORS))
+        async with state.data() as data:  # type: ignore
+            origin = data["origin"]
+        if ouigo.serves_route(origin, destination.station):
+            ouigo.warm_up()  # Chrome starts while the user answers
+            await state.set(SearchStates.operators)
+            await bot.send_message(message.chat.id,
+                                   msg["station_ok"].format(destination.station.name))
+            await bot.send_message(message.chat.id, msg["operators_question"],
+                                   reply_markup=keyboard(list(OPERATOR_CHOICES)))
+            return
         await state.set(SearchStates.departure_date)
-        await state.add_data(destination=destination.station)
         await bot.send_message(message.chat.id, msg["station_ok"].format(destination.station.name),
                                reply_markup=ReplyKeyboardRemove())
         await send_calendar(message.chat.id, "ida")
+
+
+OPERATOR_CHOICES = {
+    "🚄 Renfe y Ouigo": ["RENFE", "OUIGO"],
+    "Solo Renfe (y Avlo)": ["RENFE"],
+    "Solo Ouigo": ["OUIGO"],
+}
+
+
+@bot.message_handler(state=SearchStates.operators)
+async def operators_get(message: Message, state: StateContext):
+    """Which companies to watch, asked only on routes where Ouigo runs."""
+    operators = OPERATOR_CHOICES.get((message.text or "").strip())
+    if operators is None:
+        await bot.send_message(message.chat.id, msg["operators_invalid"],
+                               reply_markup=keyboard(list(OPERATOR_CHOICES)))
+        return
+    await state.add_data(operators=operators)
+    await state.set(SearchStates.departure_date)
+    await bot.send_message(message.chat.id, msg["ok"], reply_markup=ReplyKeyboardRemove())
+    await send_calendar(message.chat.id, "ida")
 
 
 @bot.message_handler(state=SearchStates.departure_date)
@@ -452,30 +488,73 @@ async def calendar_callback(call: CallbackQuery, state: StateContext):
     await bot.answer_callback_query(call.id, msg["old_buttons"])
 
 
+def day_times(trains: list, day: date, origin: StationRecord) -> set[str]:
+    return {f"{t.departure_time:%H:%M}" for t in trains
+            if t.departure_time.date() == day and t.origin == origin.name}
+
+
 async def ask_train_time(chat_id: int, state: StateContext, prefix: str, day: date) -> None:
-    """Show the departure times of that day's trains as buttons."""
+    """Show the departure times of that day's trains as buttons. Renfe answers in ~3 s, so its
+    times are shown at once and Ouigo's are added to the same message when they arrive."""
     async with state.data() as data:  # type: ignore
         origin, destination = data["origin"], data["destination"]
+        operators = set(data.get("operators") or ALL_OPERATORS)
     if prefix == "vuelta":
         origin, destination = destination, origin
     await state.add_data(**{f"{prefix}_day": day.isoformat()})
     await state.set(TIME_STATE[prefix])
+    when = datetime(day.year, day.month, day.day)
+
+    ouigo_task = None
+    if "OUIGO" in operators and ouigo.serves_route(origin, destination):
+        ouigo_task = asyncio.create_task(asyncio.to_thread(
+            ouigo.OuigoScraper(origin, destination, when).get_trainrides))
 
     await bot.send_message(chat_id, msg["checking_time"])
-    times: list[str] = []
-    try:
-        when = datetime(day.year, day.month, day.day)
-        trains = await asyncio.to_thread(TrainSearch(origin, destination, when).get_trainrides)
-        times = sorted({f"{t.departure_time:%H:%M}" for t in trains
-                        if t.departure_time.date() == day and t.origin == origin.name})
-    except Exception as e:  # Renfe failing: the user can still type a time
-        print(f"No he podido consultar los horarios: {e!r}")
+    times: set[str] = set()
+    if "RENFE" in operators:
+        try:
+            times |= day_times(await asyncio.to_thread(
+                Scraper(origin, destination, when).get_trainrides), day, origin)
+        except Exception as e:  # Renfe failing: the user can still type a time
+            print(f"No he podido consultar los horarios de Renfe: {e!r}")
 
-    if times:
-        text = msg["pick_time"].format(origin.name, destination.name)
-    else:
-        text = msg["pick_time_unknown"]
-    await bot.send_message(chat_id, text, reply_markup=times_keyboard(prefix, times))
+    def text_for(times: set[str], loading: bool) -> str:
+        text = (msg["pick_time"].format(origin.name, destination.name) if times
+                else msg["pick_time_unknown"])
+        return text + ("\n\n" + msg["loading_ouigo"] if loading else "")
+
+    if ouigo_task is None or ouigo_task.done() or not times:
+        # Nothing to show yet (or Ouigo already answered): wait for Ouigo and send it all at once
+        times |= await ouigo_day_times(ouigo_task, day, origin)
+        await bot.send_message(chat_id, text_for(times, False),
+                               reply_markup=times_keyboard(prefix, sorted(times)))
+        return
+
+    sent = await bot.send_message(chat_id, text_for(times, True),
+                                  reply_markup=times_keyboard(prefix, sorted(times)))
+    ouigo_times = await ouigo_day_times(ouigo_task, day, origin)
+    async with state.data() as data:  # type: ignore
+        still_choosing = data.get(f"{prefix}_day") == day.isoformat()
+    if not still_choosing or not _is_state(await state.get(), TIME_STATE[prefix]):
+        return  # the user already picked a time: leave their message alone
+    try:
+        await bot.edit_message_text(text_for(times | ouigo_times, False), chat_id,
+                                    sent.message_id,
+                                    reply_markup=times_keyboard(prefix, sorted(times | ouigo_times)))
+    except Exception as e:  # e.g. the message didn't change
+        print(f"No he podido añadir las horas de Ouigo: {e!r}")
+
+
+async def ouigo_day_times(task, day: date, origin: StationRecord) -> set[str]:
+    """Ouigo's departure times that day, or none if it fails or takes too long."""
+    if task is None:
+        return set()
+    try:
+        return day_times(await asyncio.wait_for(task, timeout=45), day, origin)
+    except Exception as e:
+        print(f"No he podido consultar los horarios de Ouigo: {e!r}")
+        return set()
 
 
 async def set_train_time(chat_id: int, state: StateContext, prefix: str,
@@ -555,7 +634,8 @@ async def check_exact_time(chat_id: int, state: StateContext, ctx: Dict[str, Any
     wanted: datetime = ctx["departure_date"]
     await bot.send_message(chat_id, msg["checking_time"], reply_markup=ReplyKeyboardRemove())
     try:
-        scraper = TrainSearch(ctx["origin"], ctx["destination"], wanted)
+        scraper = TrainSearch(ctx["origin"], ctx["destination"], wanted,
+                              operators=ctx.get("operators"))
         trains = await asyncio.to_thread(scraper.get_trainrides)
     except Exception as e:  # Renfe failing now: don't block the search because of the check
         print(f"No he podido comprobar los horarios: {e!r}")
@@ -703,7 +783,8 @@ async def search_trains(chat_id: int, ctx: Dict[str, Any]):
     scraper = TrainSearch(ctx["origin"],
                           ctx["destination"],
                           ctx["departure_date"],
-                          ctx.get("return_date"))
+                          ctx.get("return_date"),
+                          operators=ctx.get("operators"))
 
     departure_filter = TrainRideFilter(origin=ctx["origin"].name,
                                        destination=ctx["destination"].name,

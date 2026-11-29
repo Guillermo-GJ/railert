@@ -228,3 +228,26 @@ def test_iryo_link():
     assert "X0000" in link and "03216" in link and "2026-12-15" in link
     assert iryo_link(MADRID, BADAJOZ, datetime(2026, 12, 15)) is None
     assert iryo_link(MALAGA, ATOCHA, datetime(2026, 12, 15)) is not None
+
+
+@patch("trains.Scraper")
+def test_train_search_only_the_chosen_companies(renfe):
+    renfe.return_value.get_trainrides.return_value = [renfe_ride()]
+    only_renfe = TrainSearch(MADRID, VALENCIA, datetime(2026, 12, 4), operators=["RENFE"])
+    assert only_renfe.ouigo is None and only_renfe.renfe is not None
+
+    with patch("ouigo.OuigoScraper.get_trainrides",
+               return_value=ouigo.parse_search(FIXTURE.read_text(), MADRID, VALENCIA)):
+        only_ouigo = TrainSearch(MADRID, VALENCIA, datetime(2026, 12, 4), operators=["OUIGO"])
+        rides = only_ouigo.get_trainrides()
+    assert only_ouigo.renfe is None
+    assert {r.operator for r in rides} == {"OUIGO"}
+
+    # Old saved searches have no choice: watch everything
+    assert TrainSearch(MADRID, VALENCIA, datetime(2026, 12, 4)).ouigo is not None
+
+
+def test_warm_up_opens_the_browser_without_a_search():
+    with patch("ouigo._worker.submit") as submit:
+        ouigo.warm_up()
+    submit.assert_called_once_with(None)

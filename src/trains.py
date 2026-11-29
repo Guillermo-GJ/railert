@@ -7,7 +7,7 @@ search page for the same trip.
 import json
 from concurrent.futures import Future, ThreadPoolExecutor, TimeoutError as FutureTimeout
 from datetime import datetime
-from typing import List, Optional
+from typing import Iterable, List, Optional
 from urllib.parse import quote
 
 import ouigo
@@ -20,6 +20,8 @@ from scraper import Scraper
 # searches are queued for the browser), Renfe's trains don't wait: Ouigo's arrive in a later check.
 OUIGO_WAIT_S = 20
 
+ALL_OPERATORS = ("RENFE", "OUIGO")
+
 _ouigo_threads = ThreadPoolExecutor(max_workers=8, thread_name_prefix="ouigo-wait")
 
 
@@ -29,10 +31,13 @@ class TrainSearch:
 
     def __init__(self, origin: StationRecord, destination: StationRecord,
                  departure_date: datetime, return_date: Optional[datetime] = None,
-                 with_ouigo: bool = True):
-        self.renfe = Scraper(origin, destination, departure_date, return_date)
+                 operators: Optional[Iterable[str]] = None):
+        operators = set(operators or ALL_OPERATORS)
+        self.renfe = (Scraper(origin, destination, departure_date, return_date)
+                      if "RENFE" in operators else None)
         self.ouigo = (ouigo.OuigoScraper(origin, destination, departure_date, return_date)
-                      if with_ouigo and ouigo.serves_route(origin, destination) else None)
+                      if "OUIGO" in operators and ouigo.serves_route(origin, destination)
+                      else None)
         self.ouigo_error: Optional[str] = None
         # False when this check has no fresh Ouigo trains (failed or still loading)
         self.complete = True
@@ -42,7 +47,7 @@ class TrainSearch:
     def get_trainrides(self) -> List[TrainRideRecord]:
         if self.ouigo is not None and self._ouigo_pending is None:
             self._ouigo_pending = _ouigo_threads.submit(self.ouigo.get_trainrides)
-        rides = list(self.renfe.get_trainrides())
+        rides = list(self.renfe.get_trainrides()) if self.renfe is not None else []
         if self.ouigo is not None:
             rides += self._collect_ouigo()
         return sorted(rides, key=lambda r: r.departure_time)
