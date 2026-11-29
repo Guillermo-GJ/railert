@@ -57,6 +57,7 @@ user_messages = {
     "time_check_failed": "No he podido comprobar los horarios ahora mismo. Vigilaré el tren de las {} igualmente.",
     "no_trains_that_day": "Ese día no encuentro ningún tren entre esas estaciones. Escribe otra fecha, por ejemplo: 14/03/2027 09:30",
     "search_failing": "⚠️ Llevo 10 minutos sin poder consultar Renfe (sin internet o su web falla). Sigo intentándolo cada minuto.",
+    "private_bot": "🔒 Este bot es privado. Si conoces a su dueño, pásale este número para que te dé acceso: {}",
     "undefined_exception":"Oops, algo se ha roto y no sé el qué. Aquí va toda la traza: {}"
 }
 

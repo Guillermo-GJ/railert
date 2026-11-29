@@ -7,6 +7,7 @@ from typing import Any, Dict
 
 from pydantic import BaseModel
 from telebot import async_telebot, asyncio_filters
+from telebot.asyncio_handler_backends import BaseMiddleware, CancelUpdate
 from telebot.asyncio_storage import StateMemoryStorage
 from telebot.states import State, StatesGroup
 from telebot.states.asyncio.context import StateContext
@@ -19,7 +20,7 @@ import re
 from datetime import date
 
 from calendar_kb import NOOP, calendar_keyboard, describe_day, times_keyboard
-from config import get_bot_token
+from config import get_allowed_chat_ids, get_bot_token
 from messages import user_messages as msg, get_tickets_message
 from models import StationRecord
 import ouigo
@@ -62,6 +63,35 @@ class SearchContext(BaseModel):
 TOKEN = get_bot_token()
 state_storage = StateMemoryStorage()  # TODO: Don't use this in production, (idk why, but use redis)
 bot = async_telebot.AsyncTeleBot(TOKEN, state_storage=state_storage)
+
+class AllowedChatsMiddleware(BaseMiddleware):
+    """Only the chats in `allowed_chat_ids` (config.ini) can use the bot. Anyone else gets one
+    message saying the bot is private, with their chat id so the owner can add them."""
+
+    def __init__(self, allowed: set[int] | None):
+        super().__init__()
+        self.allowed = allowed
+        self.update_types = ["message", "callback_query"]
+        self._told: set[int] = set()
+
+    async def pre_process(self, update, data):
+        if self.allowed is None:
+            return None
+        chat = update.message.chat if isinstance(update, CallbackQuery) else update.chat
+        if chat.id in self.allowed:
+            return None
+        if chat.id not in self._told:  # answer once, so nobody can make the bot spam
+            self._told.add(chat.id)
+            print(f"Chat no permitido intentó usar el bot: {chat.id}")
+            try:
+                await bot.send_message(chat.id, msg["private_bot"].format(chat.id))
+            except Exception:
+                pass
+        return CancelUpdate()
+
+    async def post_process(self, update, data, exception):
+        pass
+
 
 # Users and alerts, shared with the web app
 db = Database()
@@ -777,6 +807,13 @@ async def main() -> None:
         except NotImplementedError:  # Windows: fall back to signal.signal
             signal.signal(sig, lambda *_: loop.call_soon_threadsafe(stop.set))
 
+    allowed = get_allowed_chat_ids()
+    if allowed is None:
+        print("⚠️ Cualquiera que encuentre el bot puede usarlo. Para limitarlo, añade "
+              "allowed_chat_ids=<tu id> en la sección [Telegram] de config.ini")
+    else:
+        print(f"Bot privado: {len(allowed)} chat(s) permitido(s)")
+    bot.setup_middleware(AllowedChatsMiddleware(allowed))
     bot.add_custom_filter(asyncio_filters.StateFilter(bot))
     bot.setup_middleware(StateMiddleware(bot))
 

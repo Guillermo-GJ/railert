@@ -59,6 +59,23 @@ def init_bot() -> None:
         config.write(configfile)
 
 
+def get_allowed_chat_ids(path: str = CONFIG_FILE) -> set[int] | None:
+    """Telegram chats allowed to use the bot, from `allowed_chat_ids` in the [Telegram] section
+    (comma-separated). None means everyone can use it.
+
+    Example:
+        [Telegram]
+        secret_token=...
+        allowed_chat_ids=123456789, 987654321
+    """
+    config = configparser.ConfigParser()
+    config.read(path)
+    raw = config.get("Telegram", "allowed_chat_ids", fallback="").strip()
+    if not raw:
+        return None
+    return {int(part) for part in raw.replace(";", ",").split(",") if part.strip()}
+
+
 def get_bot_token() -> str:
     """Read the configuration file to obtain the bot's secret token. If it's not there, the user
     is prompted to configure it properly.

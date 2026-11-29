@@ -24,6 +24,10 @@ Environment=PYTHONUNBUFFERED=1
 ExecStartPre=/bin/sh -c 'for i in $(seq 1 60); do getent hosts api.telegram.org >/dev/null && exit 0; sleep 2; done; exit 0'
 ExecStart=%h/renfe-bot/.venv/bin/python src/bot.py
 Restart=always
+# Seguridad: los ficheros que cree el bot (base de datos...) solo los lee tu usuario,
+# y el bot no puede ganar más permisos de los que tiene
+UMask=0077
+NoNewPrivileges=yes
 RestartSec=15
 
 [Install]
