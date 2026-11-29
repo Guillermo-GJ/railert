@@ -36,16 +36,21 @@ móvil en cuanto hay sitio, con un botón que te lleva directo a la compra.
 - 🚄 **Renfe (con Avlo) y Ouigo a la vez**: en las rutas de Ouigo vigila los dos y te avisa del
   primero que tenga sitio, con un botón para cada web. Si la ruta la hace Iryo, añade un enlace a su
   búsqueda ya rellenada (Iryo bloquea las consultas automáticas, así que no se vigila).
+  Puedes elegir vigilar los dos, solo Renfe o solo Ouigo.
 - 🎯 **Vigila un tren concreto** (por ejemplo, solo el de las 09:30) o **cualquier tren desde una hora**.
-- 📅 **Calendario** para elegir el día y **botones con las horas reales** de los trenes de ese día.
+- 📅 **Calendario** para elegir el día y **botones con las horas reales** de los trenes de ese día,
+  separados por compañía (◀ ▶ para pasar de Renfe a Ouigo).
 - 🔤 **Entiende lo que escribes**: `cordoba` → Córdoba, `zaragoza` → te ofrece Zaragoza-Delicias, Zaragoza Goya…,
   y si te equivocas te propone las estaciones más parecidas como botones.
 - 🗓️ Fechas en lenguaje natural: `14/03 09:30`, `14 de marzo a las 09:30`…
 - 🔁 **`/repetir`** tu última búsqueda, cambiando el día o la hora si quieres.
 - 📊 **`/estado`**: comprueba en cualquier momento que tu búsqueda sigue activa y cómo va.
 - 🧪 **`/prueba`**: te manda un aviso de ejemplo para comprobar que las notificaciones te llegan.
-- 💾 **No pierde tus búsquedas**: si el bot se reinicia o se va la luz, las retoma solo y te avisa
-  (⏸️ al pararse, ▶️ al volver).
+- 💾 **No pierde tus búsquedas**: se guardan en una base de datos (SQLite); si el bot se reinicia o
+  se va la luz, las retoma solo y te avisa (⏸️ al pararse, ▶️ al volver).
+- ⚡ **Una consulta para todos**: si varias personas vigilan el mismo trayecto y día, el bot
+  consulta una sola vez, para no cargar las webs.
+- 🔒 **Bot privado** si quieres: solo los chats que tú digas pueden usarlo.
 - 🌐 **Aguanta los cortes**: si no hay internet o Renfe falla, reintenta cada minuto y te avisa si
   lleva 10 minutos sin poder consultar.
 - 🔙 Ida y vuelta, filtros por precio máximo y duración máxima.
@@ -115,6 +120,22 @@ Si Docker no te deja escribir el token, créalo tú en `config.ini`:
 [Telegram]
 secret_token=123456789:ABCdefGhIjKlmNopQrsTuvWxYz
 ```
+</details>
+
+<details>
+<summary>🔒 Que solo puedan usarlo tú y quien tú digas</summary>
+
+Cualquiera que encuentre tu bot en Telegram podría usarlo. Para limitarlo, añade los números de chat
+permitidos en `config.ini`:
+
+```ini
+[Telegram]
+secret_token=...
+allowed_chat_ids=123456789, 987654321
+```
+
+Si alguien no permitido escribe al bot, este le contesta una vez que es privado y le dice su
+número de chat, para que puedas añadirlo.
 </details>
 
 ### 3. Déjalo siempre encendido (opcional, recomendado)
