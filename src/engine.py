@@ -1,0 +1,218 @@
+"""The alert engine: checks every active alert once a minute and tells its owner when there are
+seats. Alerts that need the same query (same route, days and companies) share one query, so
+many users watching the same train cost the same as one.
+
+The engine doesn't know about Telegram or the web: it calls a Notifier, and each channel
+implements one.
+"""
+
+import asyncio
+from dataclasses import dataclass, field
+from datetime import datetime
+from typing import Any, Callable, Dict, List, Optional, Protocol, Tuple
+
+import requests
+
+from db import ACTIVE, EXPIRED, FAILED, FOUND, Alert, Database
+from errors import InvalidDWRToken, InvalidTrainRideFilter
+from models import StationRecord, TrainRideFilter, TrainRideRecord
+from trains import ALL_OPERATORS, TrainSearch, filter_rides
+
+CHECK_EVERY_S = 60
+FAILURES_TO_WARN = 10  # consecutive failed checks (~10 minutes) before telling the user
+MAX_PARALLEL_QUERIES = 4
+
+
+class Notifier(Protocol):
+    """How a channel (Telegram, web push...) talks to the user. `leg` is "ida" or "vuelta"."""
+
+    async def found(self, alert: Alert, leg: str, trains: List[TrainRideRecord],
+                    origin: StationRecord, destination: StationRecord, day: datetime) -> None: ...
+
+    async def failing(self, alert: Alert) -> None: ...
+
+    async def no_such_trains(self, alert: Alert) -> None: ...
+
+    async def site_changed(self, alert: Alert) -> None: ...
+
+    async def unexpected(self, alert: Alert, error: Exception) -> None: ...
+
+    async def expired(self, alert: Alert) -> None: ...
+
+
+QueryKey = Tuple[str, str, str, Optional[str], Tuple[str, ...]]
+
+
+def query_key(ctx: Dict[str, Any]) -> QueryKey:
+    """What has to be asked to the companies for this alert. Alerts with the same key share it."""
+    return_date = ctx.get("return_date")
+    return (ctx["origin"].code, ctx["destination"].code, f"{ctx['departure_date']:%Y-%m-%d}",
+            f"{return_date:%Y-%m-%d}" if return_date else None,
+            tuple(sorted(ctx.get("operators") or ALL_OPERATORS)))
+
+
+@dataclass
+class AlertStatus:
+    """What an alert has done so far, for /estado."""
+    since: datetime = field(default_factory=datetime.now)
+    checks: int = 0
+    last_check: Optional[datetime] = None
+    last_result: str = "todavía no he consultado los trenes"
+    failures: int = 0
+
+
+class AlertEngine:
+    def __init__(self, db: Database, notifiers: Dict[str, Notifier],
+                 search_factory: Callable[..., Any] = TrainSearch,
+                 check_every_s: float = CHECK_EVERY_S):
+        self.db = db
+        self.notifiers = notifiers
+        self.search_factory = search_factory
+        self.check_every_s = check_every_s
+        self.status: Dict[int, AlertStatus] = {}
+        self._searches: Dict[QueryKey, Any] = {}
+        self._wake = asyncio.Event()
+        self._limit = asyncio.Semaphore(MAX_PARALLEL_QUERIES)
+
+    def wake(self) -> None:
+        """Check now (e.g. a new alert was created) instead of waiting for the next minute."""
+        self._wake.set()
+
+    async def run(self) -> None:
+        while True:
+            self._wake.clear()
+            try:
+                await self.check_once()
+            except asyncio.CancelledError:
+                raise
+            except Exception as e:  # never let one bad check stop every alert
+                print(f"Error inesperado en el motor de alertas: {e!r}")
+            try:
+                await asyncio.wait_for(self._wake.wait(), timeout=self.check_every_s)
+            except asyncio.TimeoutError:
+                pass
+
+    async def check_once(self) -> None:
+        alerts = [a for a in self.db.active_alerts() if not await self._expire(a)]
+        groups: Dict[QueryKey, List[Alert]] = {}
+        for alert in alerts:
+            groups.setdefault(query_key(alert.ctx), []).append(alert)
+
+        # Forget queries and statuses nobody needs any more
+        for key in set(self._searches) - set(groups):
+            del self._searches[key]
+        active_ids = {a.id for a in alerts}
+        for alert_id in set(self.status) - active_ids:
+            del self.status[alert_id]
+
+        await asyncio.gather(*(self._check_group(key, group) for key, group in groups.items()))
+
+    async def _expire(self, alert: Alert) -> bool:
+        if alert.expires_at is None or alert.expires_at > datetime.now():
+            return False
+        self.db.set_status(alert.id, EXPIRED)
+        await self._notify(alert, "expired")
+        return True
+
+    async def _check_group(self, key: QueryKey, group: List[Alert]) -> None:
+        ctx = group[0].ctx
+        search = self._searches.get(key)
+        if search is None:
+            search = self._searches[key] = self.search_factory(
+                ctx["origin"], ctx["destination"], ctx["departure_date"], ctx.get("return_date"),
+                operators=ctx.get("operators"))
+
+        async with self._limit:
+            try:
+                # The companies are queried with blocking code: run it outside the event loop
+                trains = await asyncio.to_thread(search.get_trainrides)
+            except (requests.RequestException, AssertionError) as e:
+                # No internet or a website failing for a moment: try again next minute
+                print(f"Error consultando los trenes ({e!r}), lo reintento en el siguiente minuto")
+                for alert in group:
+                    st = self.status.setdefault(alert.id, AlertStatus())
+                    st.failures += 1
+                    st.last_check = datetime.now()
+                    st.last_result = "no he podido consultar los trenes (sin internet o la web falla)"
+                    if st.failures == FAILURES_TO_WARN:
+                        await self._notify(alert, "failing")
+                return
+            except InvalidDWRToken:
+                for alert in group:
+                    self._finish(alert, FAILED)
+                    await self._notify(alert, "site_changed")
+                return
+
+        for alert in group:
+            await self._evaluate(alert, trains, search)
+
+    async def _evaluate(self, alert: Alert, trains: List[TrainRideRecord], search: Any) -> None:
+        ctx = alert.ctx
+        st = self.status.setdefault(alert.id, AlertStatus())
+        st.checks += 1
+        st.failures = 0
+        st.last_check = datetime.now()
+        try:
+            if not ctx.get("departure_done"):
+                wanted = TrainRideFilter(origin=ctx["origin"].name,
+                                         destination=ctx["destination"].name,
+                                         departure_date=ctx["departure_date"],
+                                         max_duration_minutes=ctx.get("max_duration_minutes"),
+                                         max_price=ctx.get("max_price"),
+                                         exact_time=ctx.get("exact_time", False))
+                found = filter_rides(wanted, trains, search)
+                st.last_result = "¡hay plaza!" if found else "sigue completo, sin plazas"
+                if found:
+                    ctx["departure_done"] = True
+                    self.db.update_ctx(alert.id, ctx)
+                    await self._notify(alert, "found", "ida", found, ctx["origin"],
+                                       ctx["destination"], ctx["departure_date"])
+
+            if ctx.get("return_date") and not ctx.get("return_done"):
+                wanted = TrainRideFilter(origin=ctx["destination"].name,
+                                         destination=ctx["origin"].name,
+                                         departure_date=ctx["return_date"],
+                                         max_duration_minutes=ctx.get("max_duration_minutes"),
+                                         max_price=ctx.get("max_price"))
+                found = filter_rides(wanted, trains, search)
+                if found:
+                    ctx["return_done"] = True
+                    self.db.update_ctx(alert.id, ctx)
+                    await self._notify(alert, "found", "vuelta", found, ctx["destination"],
+                                       ctx["origin"], ctx["return_date"])
+        except InvalidTrainRideFilter:
+            print(f"[alerta {alert.id}] Ningún tren encaja con el filtro, fin de la búsqueda")
+            self._finish(alert, FAILED)
+            await self._notify(alert, "no_such_trains")
+            return
+        except Exception as e:
+            print(f"[alerta {alert.id}] Error inesperado: {e!r}")
+            self._finish(alert, FAILED)
+            await self._notify(alert, "unexpected", e)
+            return
+
+        if ctx.get("departure_done") and (not ctx.get("return_date") or ctx.get("return_done")):
+            print(f"[alerta {alert.id}] Encontrados los trenes buscados, fin de la búsqueda")
+            self._finish(alert, FOUND)
+
+    def _finish(self, alert: Alert, status: str) -> None:
+        self.db.set_status(alert.id, status)
+        self.status.pop(alert.id, None)
+
+    def cancel(self, alert_id: int, status: str) -> None:
+        """Stop watching an alert (the user cancelled it)."""
+        self.db.set_status(alert_id, status)
+        self.status.pop(alert_id, None)
+
+    async def _notify(self, alert: Alert, event: str, *args) -> None:
+        notifier = self.notifiers.get(alert.channel)
+        if notifier is None:
+            print(f"[alerta {alert.id}] No hay forma de avisar por {alert.channel}")
+            return
+        try:
+            await getattr(notifier, event)(alert, *args)
+        except Exception as e:  # e.g. the user blocked the bot: the other alerts go on
+            print(f"[alerta {alert.id}] No he podido avisar ({event}): {e!r}")
+
+
+__all__ = ["AlertEngine", "AlertStatus", "Notifier", "query_key", "ACTIVE"]

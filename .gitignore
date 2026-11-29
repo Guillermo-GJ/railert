@@ -169,3 +169,7 @@ cython_debug/
 searches.json
 last_searches.json
 *.json.tmp
+
+# Base de datos de usuarios y alertas
+*.sqlite3
+*.json.migrated

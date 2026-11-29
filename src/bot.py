@@ -1,13 +1,10 @@
 """This module contains the main logic of the bot. The search process is a finite state machine."""
 
 import asyncio
-import json
-import os
 import signal
 from datetime import datetime
 from typing import Any, Dict
 
-import requests
 from pydantic import BaseModel
 from telebot import async_telebot, asyncio_filters
 from telebot.asyncio_storage import StateMemoryStorage
@@ -23,12 +20,13 @@ from datetime import date
 
 from calendar_kb import NOOP, calendar_keyboard, describe_day, times_keyboard
 from config import get_bot_token
-from errors import InvalidDWRToken, InvalidTrainRideFilter
 from messages import user_messages as msg, get_tickets_message
-from models import TrainRideFilter, StationRecord
+from models import StationRecord
 import ouigo
+from db import CANCELLED, Alert, Database
+from engine import AlertEngine, AlertStatus
 from scraper import Scraper
-from trains import ALL_OPERATORS, TrainSearch, filter_rides, iryo_link
+from trains import ALL_OPERATORS, TrainSearch, iryo_link
 from validators import validate_station, validate_date, validate_float
 
 
@@ -65,67 +63,26 @@ TOKEN = get_bot_token()
 state_storage = StateMemoryStorage()  # TODO: Don't use this in production, (idk why, but use redis)
 bot = async_telebot.AsyncTeleBot(TOKEN, state_storage=state_storage)
 
-# Searches running right now, one per chat
-ACTIVE_SEARCHES: Dict[int, asyncio.Task] = {}
-# File where running searches are saved, so they survive a restart of the bot
-SEARCHES_FILE = "searches.json"
-# Last search started in each chat, for /repetir
-LAST_SEARCHES_FILE = "last_searches.json"
-# What each running search has done so far, for /estado
-SEARCH_STATUS: Dict[int, Dict[str, Any]] = {}
-# Set while the bot is shutting down: stopped searches are kept in SEARCHES_FILE
+# Users and alerts, shared with the web app
+db = Database()
+# Set while the bot is shutting down
 SHUTTING_DOWN = False
+# Old versions kept the searches in these files: they're moved to the database on start
+OLD_SEARCHES_FILE, OLD_LAST_SEARCHES_FILE = "searches.json", "last_searches.json"
 
 
-def _serialize(ctx: Dict[str, Any]) -> Dict[str, Any]:
-    out = {}
-    for key, value in ctx.items():
-        if isinstance(value, BaseModel):
-            out[key] = {"__station__": value.model_dump()}
-        elif isinstance(value, datetime):
-            out[key] = {"__datetime__": value.isoformat()}
-        else:
-            out[key] = value
-    return out
+def active_alert(chat_id: int) -> Alert | None:
+    """The search running in this chat (the bot allows one per chat)."""
+    alerts = db.active_alerts_of(db.telegram_user(chat_id))
+    return alerts[0] if alerts else None
 
 
-def _deserialize(data: Dict[str, Any]) -> Dict[str, Any]:
-    out = {}
-    for key, value in data.items():
-        if isinstance(value, dict) and "__station__" in value:
-            out[key] = StationRecord(**value["__station__"])
-        elif isinstance(value, dict) and "__datetime__" in value:
-            out[key] = datetime.fromisoformat(value["__datetime__"])
-        else:
-            out[key] = value
-    return out
-
-
-def load_saved_searches(path: str = SEARCHES_FILE) -> Dict[int, Dict[str, Any]]:
-    """Read the searches saved on disk. Returns {chat_id: search context}."""
-    if not os.path.exists(path):
-        return {}
-    try:
-        with open(path, encoding="utf-8") as f:
-            raw = json.load(f)
-        return {int(chat_id): _deserialize(ctx) for chat_id, ctx in raw.items()}
-    except (OSError, ValueError, TypeError) as e:
-        print(f"No he podido leer {path}: {e}")
-        return {}
-
-
-def save_search(chat_id: int, ctx: Dict[str, Any] | None, path: str = SEARCHES_FILE) -> None:
-    """Save (or remove, when ctx is None) the search of a chat in the given file."""
-    searches = load_saved_searches(path)
-    if ctx is None:
-        searches.pop(chat_id, None)
-    else:
-        searches[chat_id] = ctx
-    tmp = path + ".tmp"
-    with open(tmp, "w", encoding="utf-8") as f:
-        json.dump({str(k): _serialize(v) for k, v in searches.items()}, f, ensure_ascii=False,
-                  indent=2)
-    os.replace(tmp, path)
+def last_search(chat_id: int) -> Dict[str, Any] | None:
+    """The last search started in this chat, for /repetir."""
+    alert = db.last_alert_of(db.telegram_user(chat_id))
+    if alert is None:
+        return None
+    return {k: v for k, v in alert.ctx.items() if k not in ("departure_done", "return_done")}
 
 
 def describe_search(ctx: Dict[str, Any]) -> str:
@@ -187,11 +144,10 @@ YES_NO = ["Sí", "No"]
 
 
 def start_search_task(chat_id: int, ctx: Dict[str, Any]) -> None:
-    """Save the search and run it in the background."""
-    save_search(chat_id, ctx)
-    save_search(chat_id, {k: v for k, v in ctx.items()
-                          if k not in ("departure_done", "return_done")}, LAST_SEARCHES_FILE)
-    ACTIVE_SEARCHES[chat_id] = asyncio.create_task(search_trains(chat_id, ctx))
+    """Save the search as an alert; the engine checks it right away and then every minute."""
+    alert_id = db.create_alert(db.telegram_user(chat_id), ctx, channel="telegram")
+    print(f"[alerta {alert_id}] Empiezo a buscar: {describe_search(ctx)}")
+    engine.wake()
 
 
 @bot.message_handler(commands=["start"])
@@ -212,10 +168,9 @@ async def send_help(message: Message):
 async def send_cancel(message: Message, state: StateContext):
     """Cancels the running search, or the parameter inputs if no search is running."""
     await state.delete()
-    task = ACTIVE_SEARCHES.pop(message.chat.id, None)
-    if task is not None:
-        task.cancel()
-        save_search(message.chat.id, None)
+    alert = active_alert(message.chat.id)
+    if alert is not None:
+        engine.cancel(alert.id, CANCELLED)
         await bot.send_message(message.chat.id, msg["cancel"])
     else:
         await bot.send_message(message.chat.id, msg["cancel_params"])
@@ -238,8 +193,8 @@ async def _send_test_alert_later(chat_id: int, delay: int) -> None:
     from storage import StationsStorage
     await asyncio.sleep(delay)
     try:
-        ctx = load_saved_searches().get(chat_id) or \
-            load_saved_searches(LAST_SEARCHES_FILE).get(chat_id)
+        alert = active_alert(chat_id)
+        ctx = alert.ctx if alert else last_search(chat_id)
         origin = ctx["origin"] if ctx else StationsStorage.get_station("MADRID (TODAS)")
         destination = ctx["destination"] if ctx else StationsStorage.get_station("BARCELONA-SANTS")
         when = ctx["departure_date"] if ctx else datetime.now()
@@ -260,23 +215,21 @@ async def _send_test_alert_later(chat_id: int, delay: int) -> None:
 async def send_status(message: Message):
     """Tells the user whether their search is running and how it is going."""
     chat_id = message.chat.id
-    task = ACTIVE_SEARCHES.get(chat_id)
-    ctx = load_saved_searches().get(chat_id)
-    if task is None or task.done() or ctx is None:
+    alert = active_alert(chat_id)
+    if alert is None:
         await bot.send_message(chat_id, msg["status_none"])
         return
-    st = SEARCH_STATUS.get(chat_id, {})
-    last = st.get("last_check")
-    last_text = f"{last:%H:%M:%S}" if last else "todavía ninguna"
+    st = engine.status.get(alert.id) or AlertStatus(since=alert.created_at)
+    last_text = f"{st.last_check:%H:%M:%S}" if st.last_check else "todavía ninguna"
     text = msg["status_running"].format(
-        search=describe_search(ctx),
-        since=f"{st['since']:%d/%m %H:%M}" if st.get("since") else "?",
-        checks=st.get("checks", 0),
+        search=describe_search(alert.ctx),
+        since=f"{alert.created_at:%d/%m %H:%M}",
+        checks=st.checks,
         last=last_text,
-        result=st.get("last_result", "?"),
+        result=st.last_result,
     )
-    if st.get("failures", 0) >= 3:
-        text += "\n" + msg["status_failing"].format(st["failures"])
+    if st.failures >= 3:
+        text += "\n" + msg["status_failing"].format(st.failures)
     await bot.send_message(chat_id, text)
 
 
@@ -284,7 +237,7 @@ async def send_status(message: Message):
 async def debug(message: Message, state: StateContext):
     """Debug the current state and data."""
     st = await state.get()
-    running = message.chat.id in ACTIVE_SEARCHES
+    running = active_alert(message.chat.id) is not None
     await bot.send_message(message.chat.id, f"state={st} buscando={running}")
 
 
@@ -292,7 +245,7 @@ async def debug(message: Message, state: StateContext):
 async def start_search(message: Message, state: StateContext):
     """Starts the search process by asking the user for the origin station."""
     assert message.from_user is not None
-    if message.chat.id in ACTIVE_SEARCHES:
+    if active_alert(message.chat.id) is not None:
         await bot.send_message(message.chat.id, msg["search_already_running"])
         return
     await state.set(SearchStates.origin)
@@ -311,14 +264,13 @@ REPEAT_SAME, REPEAT_TIME, REPEAT_DAY = "🔁 Igual", "🕒 Cambiar la hora", "�
 @bot.message_handler(commands=["repetir"])
 async def repeat_search(message: Message, state: StateContext):
     """Repeats the last search of this chat, optionally changing the day or the time."""
-    if message.chat.id in ACTIVE_SEARCHES:
+    if active_alert(message.chat.id) is not None:
         await bot.send_message(message.chat.id, msg["search_already_running"])
         return
-    last = load_saved_searches(LAST_SEARCHES_FILE).get(message.chat.id)
+    last = last_search(message.chat.id)
     if last is None:
         await bot.send_message(message.chat.id, msg["nothing_to_repeat"])
         return
-    last = {k: v for k, v in last.items() if k not in ("departure_done", "return_done")}
     await state.delete()
     await state.set(SearchStates.repeat_choice)
     await state.add_data(**last)
@@ -771,137 +723,46 @@ async def get_max_duration(message: Message, state: StateContext):
         await begin_search(message, state)
 
 
-async def search_trains(chat_id: int, ctx: Dict[str, Any]):
-    """Checks Renfe every minute until the wanted trains have seats, then tells the user."""
-    print(f"[{chat_id}] Empiezo a buscar: {describe_search(ctx)}")
-    status = SEARCH_STATUS[chat_id] = {"since": datetime.now(), "checks": 0, "last_check": None,
-                                        "last_result": "todavía no he consultado Renfe",
-                                        "failures": 0}
-    departure_done = ctx.get("departure_done", False)
-    return_done = ctx.get("return_done", False) or ctx.get("return_date") is None
+class TelegramNotifier:
+    """How the alert engine talks to Telegram users."""
 
-    scraper = TrainSearch(ctx["origin"],
-                          ctx["destination"],
-                          ctx["departure_date"],
-                          ctx.get("return_date"),
-                          operators=ctx.get("operators"))
+    async def found(self, alert: Alert, leg: str, trains: list, origin: StationRecord,
+                    destination: StationRecord, day: datetime) -> None:
+        await bot.send_message(alert.telegram_chat_id,
+                               get_tickets_message(trains, origin, destination),
+                               reply_markup=buy_button(origin, destination, day,
+                                                       {t.operator for t in trains}))
 
-    departure_filter = TrainRideFilter(origin=ctx["origin"].name,
-                                       destination=ctx["destination"].name,
-                                       departure_date=ctx["departure_date"],
-                                       max_duration_minutes=ctx.get("max_duration_minutes"),
-                                       max_price=ctx.get("max_price"),
-                                       exact_time=ctx.get("exact_time", False))
+    async def failing(self, alert: Alert) -> None:
+        await bot.send_message(alert.telegram_chat_id, msg["search_failing"])
 
-    if not return_done:
-        return_filter = TrainRideFilter(origin=ctx["destination"].name,
-                                        destination=ctx["origin"].name,
-                                        departure_date=ctx["return_date"],
-                                        max_duration_minutes=ctx.get("max_duration_minutes"),
-                                        max_price=ctx.get("max_price"))
+    async def no_such_trains(self, alert: Alert) -> None:
+        await bot.send_message(alert.telegram_chat_id, msg["invalid_filter"])
 
-    finished = False
-    failures = 0
-    try:
-        while not departure_done or not return_done:
-            # The scraper is blocking (requests), run it outside the event loop
-            try:
-                trains = await asyncio.to_thread(scraper.get_trainrides)
-                failures = 0
-                status.update(checks=status["checks"] + 1, last_check=datetime.now(), failures=0)
-            except (requests.RequestException, AssertionError) as e:
-                # No internet or Renfe failing for a moment: try again later instead of giving up
-                failures += 1
-                status.update(last_check=datetime.now(), failures=failures,
-                              last_result="no he podido consultar Renfe (sin internet o su web falla)")
-                print(f"Error consultando Renfe ({e!r}), intento fallido {failures}, reintento en 60 s")
-                if failures == 10:
-                    await bot.send_message(chat_id, msg["search_failing"])
-                await asyncio.sleep(60)
-                continue
-            if not departure_done:
-                departure_trains = filter_rides(departure_filter, trains, scraper)
-                departure_done = len(departure_trains) > 0
-                status["last_result"] = ("¡hay plaza!" if departure_done
-                                         else "sigue completo, sin plazas")
-                if departure_done:
-                    ctx["departure_done"] = True
-                    save_search(chat_id, ctx)
-                    await bot.send_message(chat_id,
-                                           get_tickets_message(departure_trains,
-                                                               ctx["origin"],
-                                                               ctx["destination"]),
-                                           reply_markup=buy_button(ctx["origin"],
-                                                                   ctx["destination"],
-                                                                   ctx["departure_date"],
-                                                                   {t.operator for t in
-                                                                    departure_trains}))
-            if not return_done:
-                return_trains = filter_rides(return_filter, trains, scraper)
-                return_done = len(return_trains) > 0
-                if return_done:
-                    ctx["return_done"] = True
-                    save_search(chat_id, ctx)
-                    await bot.send_message(chat_id,
-                                           get_tickets_message(return_trains,
-                                                               ctx["destination"],
-                                                               ctx["origin"]),
-                                           reply_markup=buy_button(ctx["destination"],
-                                                                   ctx["origin"],
-                                                                   ctx["return_date"],
-                                                                   {t.operator for t in
-                                                                    return_trains}))
-            if not return_done or not departure_done:
-                await asyncio.sleep(60)
-        finished = True
-        print(f"[{chat_id}] Encontrados los trenes buscados, fin de la búsqueda")
+    async def site_changed(self, alert: Alert) -> None:
+        await bot.send_message(alert.telegram_chat_id, msg["invalid_dwr_token"])
 
-    except asyncio.CancelledError:
-        # /cancelar or the bot is stopping: whoever cancelled decides what to do with the save
-        raise
+    async def unexpected(self, alert: Alert, error: Exception) -> None:
+        await bot.send_message(alert.telegram_chat_id,
+                               msg["undefined_exception"].format(str(error)))
 
-    except InvalidTrainRideFilter:
-        finished = True
-        print(f"[{chat_id}] Ningún tren encaja con el filtro, fin de la búsqueda")
-        await bot.send_message(chat_id, msg["invalid_filter"])
-
-    except InvalidDWRToken:
-        finished = True
-        await bot.send_message(chat_id, msg["invalid_dwr_token"])
-
-    except Exception as e:
-        finished = True
-        print(f"[{chat_id}] Error inesperado en la búsqueda: {e!r}")
-        await bot.send_message(chat_id, msg["undefined_exception"].format(str(e)))
-
-    finally:
-        if finished and not SHUTTING_DOWN:
-            ACTIVE_SEARCHES.pop(chat_id, None)
-            SEARCH_STATUS.pop(chat_id, None)
-            save_search(chat_id, None)
+    async def expired(self, alert: Alert) -> None:
+        pass  # Telegram alerts don't expire
 
 
-async def resume_saved_searches() -> None:
-    """Restart the searches that were running when the bot stopped, and tell their users."""
-    for chat_id, ctx in load_saved_searches().items():
-        try:
-            await bot.send_message(chat_id, msg["search_resumed"].format(describe_search(ctx)))
-        except Exception as e:  # e.g. the user blocked the bot
-            print(f"No he podido avisar al chat {chat_id}: {e}")
-        ACTIVE_SEARCHES[chat_id] = asyncio.create_task(search_trains(chat_id, ctx))
+engine = AlertEngine(db, {"telegram": TelegramNotifier()})
 
 
-async def notify_stopping() -> None:
-    """Tell every user with a running search that the bot is stopping."""
-    saved = load_saved_searches()
-    for chat_id in list(ACTIVE_SEARCHES):
-        ctx = saved.get(chat_id)
-        if ctx is None:
+async def tell_active_users(message_key: str) -> None:
+    """Send a message about their search to everyone with an active Telegram alert."""
+    for alert in db.active_alerts():
+        if alert.channel != "telegram":
             continue
         try:
-            await bot.send_message(chat_id, msg["search_paused"].format(describe_search(ctx)))
-        except Exception as e:
-            print(f"No he podido avisar al chat {chat_id}: {e}")
+            await bot.send_message(alert.telegram_chat_id,
+                                   msg[message_key].format(describe_search(alert.ctx)))
+        except Exception as e:  # e.g. the user blocked the bot
+            print(f"No he podido avisar de la alerta {alert.id}: {e}")
 
 
 async def main() -> None:
@@ -930,18 +791,20 @@ async def main() -> None:
         ])
     except Exception as e:
         print(f"No he podido registrar el menú de comandos: {e!r}")
-    await resume_saved_searches()
+    imported = db.import_json_files(OLD_SEARCHES_FILE, OLD_LAST_SEARCHES_FILE)
+    if imported:
+        print(f"He pasado {imported} búsquedas de los ficheros antiguos a la base de datos")
+    await tell_active_users("search_resumed")
+    engine_task = asyncio.create_task(engine.run())
     polling = asyncio.create_task(bot.infinity_polling())
     print("Ya estoy corriendo! Corre a Telegram e interactúa conmigo con los comandos /start o /help")
 
     await stop.wait()
     print("Parando el bot...")
     SHUTTING_DOWN = True
-    await notify_stopping()
-
-    for task in ACTIVE_SEARCHES.values():
-        task.cancel()
-    await asyncio.gather(*ACTIVE_SEARCHES.values(), return_exceptions=True)
+    engine_task.cancel()
+    await asyncio.gather(engine_task, return_exceptions=True)
+    await tell_active_users("search_paused")
     await bot.stop_polling() if hasattr(bot, "stop_polling") else None
     polling.cancel()
     await asyncio.gather(polling, return_exceptions=True)

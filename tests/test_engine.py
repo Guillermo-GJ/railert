@@ -1,0 +1,219 @@
+"""Tests for the alerts database and the alert engine, with fake trains and a fake notifier."""
+
+import asyncio
+import json
+from datetime import datetime, timedelta
+
+import pytest
+import requests
+
+from db import ACTIVE, CANCELLED, EXPIRED, FAILED, FOUND, Database
+from engine import FAILURES_TO_WARN, AlertEngine, query_key
+from errors import InvalidDWRToken
+from models import StationRecord, TrainRideRecord
+
+MADRID = StationRecord(name="MADRID (TODAS)", code="0071,MADRI,null")
+ZARAGOZA = StationRecord(name="ZARAGOZA-DELICIAS", code="0071,04040,04040")
+DAY = datetime(2027, 3, 14, 9, 30)
+
+
+def ride(hour=9, minute=30, available=True, origin=MADRID, destination=ZARAGOZA, day=DAY):
+    when = day.replace(hour=hour, minute=minute)
+    return TrainRideRecord(origin=origin.name, destination=destination.name, departure_time=when,
+                           arrival_time=when + timedelta(hours=1, minutes=20), duration=80,
+                           price=25.0, available=available, train_type="AVE")
+
+
+def search_ctx(**changes):
+    ctx = {"origin": MADRID, "destination": ZARAGOZA, "departure_date": DAY, "exact_time": True}
+    ctx.update(changes)
+    return ctx
+
+
+class FakeSearch:
+    """Stands in for TrainSearch: returns whatever the test puts in `results`."""
+    created = []
+
+    def __init__(self, origin, destination, departure_date, return_date=None, operators=None):
+        self.calls = 0
+        self.complete = True
+        FakeSearch.created.append(self)
+
+    def get_trainrides(self):
+        self.calls += 1
+        result = FakeSearch.results
+        if isinstance(result, BaseException):
+            raise result
+        return list(result)
+
+
+class FakeNotifier:
+    def __init__(self):
+        self.events = []
+
+    async def found(self, alert, leg, trains, origin, destination, day):
+        self.events.append(("found", alert.id, leg, [t.departure_time.hour for t in trains]))
+
+    async def failing(self, alert):
+        self.events.append(("failing", alert.id))
+
+    async def no_such_trains(self, alert):
+        self.events.append(("no_such_trains", alert.id))
+
+    async def site_changed(self, alert):
+        self.events.append(("site_changed", alert.id))
+
+    async def unexpected(self, alert, error):
+        self.events.append(("unexpected", alert.id))
+
+    async def expired(self, alert):
+        self.events.append(("expired", alert.id))
+
+
+@pytest.fixture
+def db(tmp_path):
+    database = Database(str(tmp_path / "test.sqlite3"))
+    yield database
+    database.close()
+
+
+@pytest.fixture
+def setup(db):
+    FakeSearch.created = []
+    FakeSearch.results = [ride(available=False)]
+    notifier = FakeNotifier()
+    engine = AlertEngine(db, {"telegram": notifier}, search_factory=FakeSearch)
+    return db, engine, notifier
+
+
+# ---------- Database ----------
+
+def test_users_and_alerts_round_trip(db):
+    user = db.telegram_user(111)
+    assert db.telegram_user(111) == user  # same chat, same user
+    alert_id = db.create_alert(user, search_ctx(max_price=40.0, operators=["RENFE"]))
+    alert = db.get_alert(alert_id)
+    assert alert.status == ACTIVE and alert.telegram_chat_id == 111
+    assert alert.ctx["origin"] == MADRID and alert.ctx["departure_date"] == DAY
+    assert alert.ctx["max_price"] == 40.0 and alert.ctx["operators"] == ["RENFE"]
+    assert [a.id for a in db.active_alerts_of(user)] == [alert_id]
+
+    db.set_status(alert_id, CANCELLED)
+    assert db.active_alerts() == []
+    assert db.last_alert_of(user).id == alert_id
+
+
+def test_import_old_json_files(db, tmp_path):
+    def saved(ctx):
+        return {"origin": {"__station__": ctx["origin"].model_dump()},
+                "destination": {"__station__": ctx["destination"].model_dump()},
+                "departure_date": {"__datetime__": ctx["departure_date"].isoformat()}}
+    running, last = tmp_path / "searches.json", tmp_path / "last_searches.json"
+    running.write_text(json.dumps({"111": saved(search_ctx())}))
+    last.write_text(json.dumps({"111": saved(search_ctx()), "222": saved(search_ctx())}))
+
+    assert db.import_json_files(str(running), str(last)) == 1
+    assert [a.telegram_chat_id for a in db.active_alerts()] == [111]
+    assert db.last_alert_of(db.telegram_user(222)).status == FOUND  # kept for /repetir
+    assert not running.exists() and (tmp_path / "searches.json.migrated").exists()
+    assert db.import_json_files(str(running), str(last)) == 0  # only once
+
+
+# ---------- Engine ----------
+
+def test_alerts_for_the_same_trip_share_one_query(setup):
+    db, engine, _ = setup
+    for chat_id in (1, 2, 3):
+        db.create_alert(db.telegram_user(chat_id), search_ctx())
+    db.create_alert(db.telegram_user(4), search_ctx(departure_date=DAY + timedelta(days=1)))
+    asyncio.run(engine.check_once())
+    assert len(FakeSearch.created) == 2
+    assert sorted(s.calls for s in FakeSearch.created) == [1, 1]
+
+
+def test_found_seat_notifies_once_and_finishes(setup):
+    db, engine, notifier = setup
+    alert_id = db.create_alert(db.telegram_user(1), search_ctx())
+    asyncio.run(engine.check_once())
+    assert notifier.events == [] and db.get_alert(alert_id).status == ACTIVE
+    assert engine.status[alert_id].last_result == "sigue completo, sin plazas"
+
+    FakeSearch.results = [ride(available=True)]
+    asyncio.run(engine.check_once())
+    assert notifier.events == [("found", alert_id, "ida", [9])]
+    assert db.get_alert(alert_id).status == FOUND
+
+    asyncio.run(engine.check_once())  # finished: no second alert
+    assert len(notifier.events) == 1
+
+
+def test_round_trip_waits_for_both_legs(setup):
+    db, engine, notifier = setup
+    back = DAY + timedelta(days=2, hours=8)
+    alert_id = db.create_alert(db.telegram_user(1), search_ctx(return_date=back))
+    FakeSearch.results = [ride(available=True),
+                          ride(hour=17, minute=30, available=False, origin=ZARAGOZA,
+                               destination=MADRID, day=back)]
+    asyncio.run(engine.check_once())
+    assert notifier.events == [("found", alert_id, "ida", [9])]
+    alert = db.get_alert(alert_id)
+    assert alert.status == ACTIVE and alert.ctx["departure_done"]
+
+    FakeSearch.results = [ride(hour=17, minute=30, available=True, origin=ZARAGOZA,
+                               destination=MADRID, day=back)]
+    asyncio.run(engine.check_once())
+    assert notifier.events[-1] == ("found", alert_id, "vuelta", [17])
+    assert db.get_alert(alert_id).status == FOUND
+
+
+def test_network_errors_retry_and_warn_after_ten(setup):
+    db, engine, notifier = setup
+    alert_id = db.create_alert(db.telegram_user(1), search_ctx())
+    FakeSearch.results = requests.ConnectionError("no internet")
+    for _ in range(FAILURES_TO_WARN + 2):
+        asyncio.run(engine.check_once())
+    assert notifier.events == [("failing", alert_id)]
+    assert db.get_alert(alert_id).status == ACTIVE
+
+
+def test_no_matching_train_ends_the_alert(setup):
+    db, engine, notifier = setup
+    alert_id = db.create_alert(db.telegram_user(1), search_ctx())
+    FakeSearch.results = [ride(hour=11)]  # no 09:30 train that day
+    asyncio.run(engine.check_once())
+    assert notifier.events == [("no_such_trains", alert_id)]
+    assert db.get_alert(alert_id).status == FAILED
+
+
+def test_site_changed_ends_every_alert_of_the_query(setup):
+    db, engine, notifier = setup
+    ids = [db.create_alert(db.telegram_user(chat), search_ctx()) for chat in (1, 2)]
+    FakeSearch.results = InvalidDWRToken()
+    asyncio.run(engine.check_once())
+    assert sorted(e[1] for e in notifier.events) == ids
+    assert all(db.get_alert(i).status == FAILED for i in ids)
+
+
+def test_expired_alerts_stop(setup):
+    db, engine, notifier = setup
+    alert_id = db.create_alert(db.telegram_user(1), search_ctx(), channel="telegram",
+                               expires_at=datetime.now() - timedelta(minutes=1))
+    asyncio.run(engine.check_once())
+    assert notifier.events == [("expired", alert_id)]
+    assert db.get_alert(alert_id).status == EXPIRED
+    assert FakeSearch.created == []
+
+
+def test_cancelled_alert_is_not_checked(setup):
+    db, engine, _ = setup
+    alert_id = db.create_alert(db.telegram_user(1), search_ctx())
+    engine.cancel(alert_id, CANCELLED)
+    asyncio.run(engine.check_once())
+    assert FakeSearch.created == []
+
+
+def test_query_key_ignores_time_and_filters():
+    early = search_ctx(max_price=10.0)
+    late = search_ctx(departure_date=DAY.replace(hour=20), exact_time=False)
+    assert query_key(early) == query_key(late)
+    assert query_key(early) != query_key(search_ctx(operators=["RENFE"]))
