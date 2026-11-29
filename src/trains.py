@@ -99,6 +99,27 @@ def filter_rides(ride_filter: TrainRideFilter, trains: List[TrainRideRecord], se
         return []
 
 
+def renfe_link(origin: StationRecord, destination: StationRecord, day: datetime) -> str:
+    """renfe.com search already filled in with the stations and the day."""
+    return ("https://www.renfe.com/es/es/buscador-billetes"
+            f"?origin={ouigo.renfe_station_id(origin)}"
+            f"&destination={ouigo.renfe_station_id(destination)}&departure-date={day:%Y-%m-%d}")
+
+
+def booking_links(origin: StationRecord, destination: StationRecord, day: datetime,
+                  operators: Iterable[str]) -> dict:
+    """Where to book: one search page per company with seats, plus Iryo's to compare."""
+    operators = set(operators)
+    links = {}
+    if "RENFE" in operators:
+        links["renfe"] = renfe_link(origin, destination, day)
+    if "OUIGO" in operators and ouigo.serves_route(origin, destination):
+        links["ouigo"] = ouigo.search_link(origin, destination, day)
+    if (iryo := iryo_link(origin, destination, day)) is not None:
+        links["iryo"] = iryo
+    return links
+
+
 # Iryo stations, by Renfe station code. "X0000" is Iryo's "Madrid (all stations)".
 IRYO_GROUP_CODES = {"MADRI": "X0000", "BARCE": "71801", "VALEN": "03216", "ZARAG": "04040",
                     "TARRA": "04104", "CUENC": "03208", "ANTEQ": "02003"}

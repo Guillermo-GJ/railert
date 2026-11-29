@@ -13,10 +13,10 @@ from typing import Any, Callable, Dict, List, Optional, Protocol, Tuple
 
 import requests
 
-from db import ACTIVE, EXPIRED, FAILED, FOUND, Alert, Database
+from db import EXPIRED, FAILED, FOUND, Alert, Database
 from errors import InvalidDWRToken, InvalidTrainRideFilter
 from models import StationRecord, TrainRideFilter, TrainRideRecord
-from trains import ALL_OPERATORS, TrainSearch, filter_rides
+from trains import ALL_OPERATORS, TrainSearch, booking_links, filter_rides
 
 CHECK_EVERY_S = 60
 FAILURES_TO_WARN = 10  # consecutive failed checks (~10 minutes) before telling the user
@@ -215,4 +215,45 @@ class AlertEngine:
             print(f"[alerta {alert.id}] No he podido avisar ({event}): {e!r}")
 
 
-__all__ = ["AlertEngine", "AlertStatus", "Notifier", "query_key", "ACTIVE"]
+
+
+class OutboxNotifier:
+    """For channels that deliver from another process (the web app sends push notifications):
+    each event is stored in the database's notifications table, and that process delivers it."""
+
+    def __init__(self, db: Database, channel: str):
+        self.db = db
+        self.channel = channel
+
+    def _add(self, alert: Alert, kind: str, payload: Dict[str, Any]) -> None:
+        self.db.add_notification(alert.user_id, alert.id, self.channel, kind, payload)
+
+    async def found(self, alert: Alert, leg: str, trains: List[TrainRideRecord],
+                    origin: StationRecord, destination: StationRecord, day: datetime) -> None:
+        self._add(alert, "found", {
+            "leg": leg,
+            "origin": origin.name,
+            "destination": destination.name,
+            "day": f"{day:%Y-%m-%d}",
+            "trains": [{"operator": t.operator, "train_type": t.train_type,
+                        "departure": t.departure_time.isoformat(timespec="minutes"),
+                        "arrival": t.arrival_time.isoformat(timespec="minutes"),
+                        "price": None if t.price != t.price else t.price}  # NaN -> unknown
+                       for t in trains],
+            "links": booking_links(origin, destination, day, {t.operator for t in trains}),
+        })
+
+    async def failing(self, alert: Alert) -> None:
+        self._add(alert, "failing", {})
+
+    async def no_such_trains(self, alert: Alert) -> None:
+        self._add(alert, "no_such_trains", {})
+
+    async def site_changed(self, alert: Alert) -> None:
+        self._add(alert, "site_changed", {})
+
+    async def unexpected(self, alert: Alert, error: Exception) -> None:
+        self._add(alert, "unexpected", {"error": type(error).__name__})
+
+    async def expired(self, alert: Alert) -> None:
+        self._add(alert, "expired", {})

@@ -25,9 +25,9 @@ from messages import user_messages as msg, get_tickets_message
 from models import StationRecord
 import ouigo
 from db import CANCELLED, Alert, Database
-from engine import AlertEngine, AlertStatus
+from engine import AlertEngine, AlertStatus, OutboxNotifier
 from scraper import Scraper
-from trains import ALL_OPERATORS, TrainSearch, iryo_link
+from trains import ALL_OPERATORS, TrainSearch, iryo_link, renfe_link
 from validators import validate_station, validate_date, validate_float
 
 
@@ -127,16 +127,6 @@ def describe_search(ctx: Dict[str, Any]) -> str:
     if ctx.get("return_date"):
         text += f", vuelta {ctx['return_date'].strftime('%d/%m/%Y %H:%M')}"
     return text
-
-
-def renfe_link(origin: StationRecord, destination: StationRecord, day: datetime) -> str:
-    """renfe.com search already filled in with the stations and the day."""
-    def station_id(station: StationRecord) -> str:
-        parts = station.code.split(",")
-        return parts[1] if len(parts) > 1 else station.code
-    return ("https://www.renfe.com/es/es/buscador-billetes"
-            f"?origin={station_id(origin)}&destination={station_id(destination)}"
-            f"&departure-date={day:%Y-%m-%d}")
 
 
 def buy_button(origin: StationRecord, destination: StationRecord, day: datetime,
@@ -811,7 +801,8 @@ class TelegramNotifier:
         pass  # Telegram alerts don't expire
 
 
-engine = AlertEngine(db, {"telegram": TelegramNotifier()})
+# Web alerts are stored as notifications; the web app delivers them as push notifications
+engine = AlertEngine(db, {"telegram": TelegramNotifier(), "web": OutboxNotifier(db, "web")})
 
 
 async def tell_active_users(message_key: str) -> None:

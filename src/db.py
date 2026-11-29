@@ -41,6 +41,18 @@ CREATE TABLE IF NOT EXISTS alerts (
 );
 CREATE INDEX IF NOT EXISTS alerts_by_status ON alerts(status);
 CREATE INDEX IF NOT EXISTS alerts_by_user ON alerts(user_id, created_at);
+CREATE TABLE IF NOT EXISTS notifications (
+    id INTEGER PRIMARY KEY,
+    user_id INTEGER NOT NULL REFERENCES users(id),
+    alert_id INTEGER REFERENCES alerts(id),
+    channel TEXT NOT NULL,              -- who has to deliver it: web...
+    kind TEXT NOT NULL,                 -- found, failing, no_such_trains, expired...
+    payload TEXT NOT NULL,              -- JSON with what to show
+    created_at TEXT NOT NULL,
+    sent_at TEXT                        -- NULL until the channel delivers it
+);
+CREATE INDEX IF NOT EXISTS notifications_pending ON notifications(channel, sent_at);
+CREATE INDEX IF NOT EXISTS notifications_by_user ON notifications(user_id, id);
 """
 
 
@@ -82,13 +94,30 @@ class Alert:
     created_at: datetime
     expires_at: Optional[datetime]
     telegram_chat_id: Optional[int] = None
+    updated_at: Optional[datetime] = None
+
+
+@dataclass
+class Notification:
+    id: int
+    user_id: int
+    alert_id: Optional[int]
+    channel: str
+    kind: str
+    payload: Dict[str, Any]
+    created_at: datetime
+    sent_at: Optional[datetime]
 
 
 class Database:
     def __init__(self, path: str = DB_PATH):
         self.path = path
-        self._conn = sqlite3.connect(path, check_same_thread=False)
+        # The bot and the web API use the same file from two processes: WAL lets one write while
+        # the other reads, and busy_timeout waits instead of failing if both write at once
+        self._conn = sqlite3.connect(path, check_same_thread=False, timeout=10)
         self._conn.row_factory = sqlite3.Row
+        self._conn.execute("PRAGMA journal_mode = WAL")
+        self._conn.execute("PRAGMA busy_timeout = 10000")
         self._conn.execute("PRAGMA foreign_keys = ON")
         self._conn.executescript(SCHEMA)
         self._lock = threading.Lock()
@@ -111,6 +140,27 @@ class Database:
             return self._conn.execute(
                 "INSERT INTO users (telegram_chat_id, created_at) VALUES (?, ?)",
                 (chat_id, self._now())).lastrowid
+
+    def google_user(self, google_sub: str, email: Optional[str] = None) -> int:
+        """Id of the user behind a Google account (its stable 'sub' id), creating it the first
+        time. The email is only kept to show it back to the user."""
+        with self._lock, self._conn:
+            row = self._conn.execute("SELECT id, email FROM users WHERE google_sub = ?",
+                                     (google_sub,)).fetchone()
+            if row:
+                if email and email != row["email"]:
+                    self._conn.execute("UPDATE users SET email = ? WHERE id = ?",
+                                       (email, row["id"]))
+                return row["id"]
+            return self._conn.execute(
+                "INSERT INTO users (google_sub, email, created_at) VALUES (?, ?, ?)",
+                (google_sub, email, self._now())).lastrowid
+
+    def user_email(self, user_id: int) -> Optional[str]:
+        with self._lock:
+            row = self._conn.execute("SELECT email FROM users WHERE id = ?",
+                                     (user_id,)).fetchone()
+        return row["email"] if row else None
 
     # ---------- Alerts ----------
 
@@ -144,7 +194,8 @@ class Database:
                       created_at=datetime.fromisoformat(r["created_at"]),
                       expires_at=(datetime.fromisoformat(r["expires_at"])
                                   if r["expires_at"] else None),
-                      telegram_chat_id=r["telegram_chat_id"]) for r in rows]
+                      telegram_chat_id=r["telegram_chat_id"],
+                      updated_at=datetime.fromisoformat(r["updated_at"])) for r in rows]
 
     def get_alert(self, alert_id: int) -> Optional[Alert]:
         found = self._alerts("alerts.id = ?", (alert_id,))
@@ -157,9 +208,51 @@ class Database:
         return self._alerts("alerts.status = ? AND alerts.user_id = ? ORDER BY alerts.id",
                             (ACTIVE, user_id))
 
+    def alerts_of(self, user_id: int, limit: int = 50) -> List[Alert]:
+        """A user's alerts, newest first (any status)."""
+        return self._alerts("alerts.user_id = ? ORDER BY alerts.id DESC LIMIT ?",
+                            (user_id, limit))
+
     def last_alert_of(self, user_id: int) -> Optional[Alert]:
         found = self._alerts("alerts.user_id = ? ORDER BY alerts.id DESC LIMIT 1", (user_id,))
         return found[0] if found else None
+
+    # ---------- Notifications for channels that run in another process (web) ----------
+
+    def add_notification(self, user_id: int, alert_id: Optional[int], channel: str, kind: str,
+                         payload: Dict[str, Any]) -> int:
+        with self._lock, self._conn:
+            return self._conn.execute(
+                "INSERT INTO notifications (user_id, alert_id, channel, kind, payload, "
+                "created_at) VALUES (?, ?, ?, ?, ?, ?)",
+                (user_id, alert_id, channel, kind, json.dumps(payload, ensure_ascii=False),
+                 self._now())).lastrowid
+
+    def _notifications(self, where: str, params: tuple = ()) -> List[Notification]:
+        with self._lock:
+            rows = self._conn.execute(f"SELECT * FROM notifications WHERE {where}",
+                                      params).fetchall()
+        return [Notification(id=r["id"], user_id=r["user_id"], alert_id=r["alert_id"],
+                             channel=r["channel"], kind=r["kind"],
+                             payload=json.loads(r["payload"]),
+                             created_at=datetime.fromisoformat(r["created_at"]),
+                             sent_at=(datetime.fromisoformat(r["sent_at"])
+                                      if r["sent_at"] else None)) for r in rows]
+
+    def pending_notifications(self, channel: str, limit: int = 100) -> List[Notification]:
+        return self._notifications("channel = ? AND sent_at IS NULL ORDER BY id LIMIT ?",
+                                   (channel, limit))
+
+    def mark_notification_sent(self, notification_id: int) -> None:
+        with self._lock, self._conn:
+            self._conn.execute("UPDATE notifications SET sent_at = ? WHERE id = ?",
+                               (self._now(), notification_id))
+
+    def notifications_of(self, user_id: int, after_id: int = 0, limit: int = 50
+                         ) -> List[Notification]:
+        """A user's notifications newer than `after_id`, oldest first."""
+        return self._notifications("user_id = ? AND id > ? ORDER BY id LIMIT ?",
+                                   (user_id, after_id, limit))
 
     # ---------- Moving from the old JSON files ----------
 

@@ -217,3 +217,53 @@ def test_query_key_ignores_time_and_filters():
     late = search_ctx(departure_date=DAY.replace(hour=20), exact_time=False)
     assert query_key(early) == query_key(late)
     assert query_key(early) != query_key(search_ctx(operators=["RENFE"]))
+
+
+# ---------- Web: Google users and notifications stored for the web app ----------
+
+def test_google_users(db):
+    user = db.google_user("google-sub-1", "a@example.com")
+    assert db.google_user("google-sub-1", "a@example.com") == user
+    db.google_user("google-sub-1", "b@example.com")
+    assert db.user_email(user) == "b@example.com"
+    assert db.google_user("google-sub-2") != user
+
+
+def test_web_alert_found_goes_to_the_outbox(db):
+    from engine import OutboxNotifier
+    FakeSearch.created = []
+    FakeSearch.results = [ride(available=True)]
+    engine = AlertEngine(db, {"web": OutboxNotifier(db, "web")}, search_factory=FakeSearch)
+    user = db.google_user("sub")
+    alert_id = db.create_alert(user, search_ctx(operators=["RENFE"]), channel="web")
+    asyncio.run(engine.check_once())
+
+    pending = db.pending_notifications("web")
+    assert len(pending) == 1
+    note = pending[0]
+    assert (note.user_id, note.alert_id, note.kind) == (user, alert_id, "found")
+    assert note.payload["trains"][0]["departure"] == "2027-03-14T09:30"
+    assert note.payload["links"]["renfe"].startswith("https://www.renfe.com/")
+    assert "ouigo" not in note.payload["links"]
+    assert db.notifications_of(user)[0].id == note.id
+
+    db.mark_notification_sent(note.id)
+    assert db.pending_notifications("web") == []
+    assert db.notifications_of(user, after_id=note.id) == []
+
+
+def test_alerts_of_newest_first(db):
+    user = db.telegram_user(1)
+    first = db.create_alert(user, search_ctx())
+    second = db.create_alert(user, search_ctx())
+    assert [a.id for a in db.alerts_of(user)] == [second, first]
+
+
+def test_database_is_shared_between_processes(tmp_path):
+    """The bot and the web API open the same file: what one writes, the other sees."""
+    path = str(tmp_path / "shared.sqlite3")
+    bot_side, web_side = Database(path), Database(path)
+    alert_id = web_side.create_alert(web_side.google_user("sub"), search_ctx(), channel="web")
+    assert [a.id for a in bot_side.active_alerts()] == [alert_id]
+    bot_side.close()
+    web_side.close()
