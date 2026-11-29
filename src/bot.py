@@ -19,7 +19,7 @@ from telebot.types import (BotCommand, CallbackQuery, InlineKeyboardButton, Inli
 import re
 from datetime import date
 
-from calendar_kb import NOOP, calendar_keyboard, describe_day, times_keyboard
+from calendar_kb import NOOP, calendar_keyboard, describe_day, operator_times_keyboard
 from config import get_allowed_chat_ids, get_bot_token
 from messages import user_messages as msg, get_tickets_message
 from models import StationRecord
@@ -457,6 +457,17 @@ async def calendar_callback(call: CallbackQuery, state: StateContext):
         await ask_train_time(chat_id, state, prefix, day)
         return
 
+    if kind == "tab" and _is_state(current, TIME_STATE[prefix]):
+        await state.add_data(**{f"{prefix}_tab": value})
+        async with state.data() as data:  # type: ignore
+            times = data.get(f"{prefix}_times") or {}
+        await bot.answer_callback_query(call.id)
+        if times:
+            await bot.edit_message_reply_markup(
+                chat_id, call.message.message_id,
+                reply_markup=operator_times_keyboard(prefix, times, value))
+        return
+
     if kind == "time" and _is_state(current, TIME_STATE[prefix]):
         await bot.answer_callback_query(call.id)
         await bot.edit_message_reply_markup(chat_id, call.message.message_id, reply_markup=None)
@@ -470,21 +481,19 @@ async def calendar_callback(call: CallbackQuery, state: StateContext):
     await bot.answer_callback_query(call.id, msg["old_buttons"])
 
 
-def day_times(trains: list, day: date, origin: StationRecord) -> set[str]:
-    return {f"{t.departure_time:%H:%M}" for t in trains
-            if t.departure_time.date() == day and t.origin == origin.name}
+def day_times(trains: list, day: date, origin: StationRecord) -> list[str]:
+    return sorted({f"{t.departure_time:%H:%M}" for t in trains
+                   if t.departure_time.date() == day and t.origin == origin.name})
 
 
 async def ask_train_time(chat_id: int, state: StateContext, prefix: str, day: date) -> None:
-    """Show the departure times of that day's trains as buttons. Renfe answers in ~3 s, so its
-    times are shown at once and Ouigo's are added to the same message when they arrive."""
+    """Show the departure times of that day's trains as buttons, one tab per company. Renfe
+    answers in ~3 s, so its tab is shown at once and Ouigo's fills in when it arrives."""
     async with state.data() as data:  # type: ignore
         origin, destination = data["origin"], data["destination"]
         operators = set(data.get("operators") or ALL_OPERATORS)
     if prefix == "vuelta":
         origin, destination = destination, origin
-    await state.add_data(**{f"{prefix}_day": day.isoformat()})
-    await state.set(TIME_STATE[prefix])
     when = datetime(day.year, day.month, day.day)
 
     ouigo_task = None
@@ -492,51 +501,72 @@ async def ask_train_time(chat_id: int, state: StateContext, prefix: str, day: da
         ouigo_task = asyncio.create_task(asyncio.to_thread(
             ouigo.OuigoScraper(origin, destination, when).get_trainrides))
 
+    # None = still loading
+    times: Dict[str, list[str] | None] = {}
+    if "RENFE" in operators:
+        times["RENFE"] = []
+    if ouigo_task is not None:
+        times["OUIGO"] = None
+    await state.add_data(**{f"{prefix}_day": day.isoformat(), f"{prefix}_times": times,
+                            f"{prefix}_tab": next(iter(times), "RENFE")})
+    await state.set(TIME_STATE[prefix])
+
     await bot.send_message(chat_id, msg["checking_time"])
-    times: set[str] = set()
     if "RENFE" in operators:
         try:
-            times |= day_times(await asyncio.to_thread(
+            times["RENFE"] = day_times(await asyncio.to_thread(
                 Scraper(origin, destination, when).get_trainrides), day, origin)
         except Exception as e:  # Renfe failing: the user can still type a time
             print(f"No he podido consultar los horarios de Renfe: {e!r}")
 
-    def text_for(times: set[str], loading: bool) -> str:
-        text = (msg["pick_time"].format(origin.name, destination.name) if times
-                else msg["pick_time_unknown"])
-        return text + ("\n\n" + msg["loading_ouigo"] if loading else "")
+    def text_for(current: Dict[str, list[str] | None]) -> str:
+        if not any(current.values()) and None not in current.values():
+            return msg["pick_time_unknown"]
+        text = msg["pick_time"].format(origin.name, destination.name)
+        if len(current) > 1:
+            text += "\n\n" + msg["pick_time_tabs"]
+        return text
 
-    if ouigo_task is None or ouigo_task.done() or not times:
+    async def show(message_id: int | None) -> int:
+        async with state.data() as data:  # type: ignore
+            tab = data.get(f"{prefix}_tab", "RENFE")
+        await state.add_data(**{f"{prefix}_times": dict(times)})
+        markup = operator_times_keyboard(prefix, times, tab)
+        if message_id is None:
+            return (await bot.send_message(chat_id, text_for(times), reply_markup=markup)).message_id
+        await bot.edit_message_text(text_for(times), chat_id, message_id, reply_markup=markup)
+        return message_id
+
+    if ouigo_task is None or ouigo_task.done() or not times.get("RENFE"):
         # Nothing to show yet (or Ouigo already answered): wait for Ouigo and send it all at once
-        times |= await ouigo_day_times(ouigo_task, day, origin)
-        await bot.send_message(chat_id, text_for(times, False),
-                               reply_markup=times_keyboard(prefix, sorted(times)))
+        if ouigo_task is not None:
+            times["OUIGO"] = await ouigo_day_times(ouigo_task, day, origin)
+            if not times.get("RENFE") and times["OUIGO"]:
+                await state.add_data(**{f"{prefix}_tab": "OUIGO"})
+        await show(None)
         return
 
-    sent = await bot.send_message(chat_id, text_for(times, True),
-                                  reply_markup=times_keyboard(prefix, sorted(times)))
-    ouigo_times = await ouigo_day_times(ouigo_task, day, origin)
+    message_id = await show(None)
+    times["OUIGO"] = await ouigo_day_times(ouigo_task, day, origin)
     async with state.data() as data:  # type: ignore
         still_choosing = data.get(f"{prefix}_day") == day.isoformat()
     if not still_choosing or not _is_state(await state.get(), TIME_STATE[prefix]):
         return  # the user already picked a time: leave their message alone
     try:
-        await bot.edit_message_text(text_for(times | ouigo_times, False), chat_id,
-                                    sent.message_id,
-                                    reply_markup=times_keyboard(prefix, sorted(times | ouigo_times)))
+        await show(message_id)
     except Exception as e:  # e.g. the message didn't change
         print(f"No he podido añadir las horas de Ouigo: {e!r}")
 
 
-async def ouigo_day_times(task, day: date, origin: StationRecord) -> set[str]:
+async def ouigo_day_times(task, day: date, origin: StationRecord) -> list[str]:
     """Ouigo's departure times that day, or none if it fails or takes too long."""
     if task is None:
-        return set()
+        return []
     try:
         return day_times(await asyncio.wait_for(task, timeout=45), day, origin)
     except Exception as e:
         print(f"No he podido consultar los horarios de Ouigo: {e!r}")
-        return set()
+        return []
 
 
 async def set_train_time(chat_id: int, state: StateContext, prefix: str,
@@ -711,7 +741,8 @@ async def begin_search(message: Message, state: StateContext):
     async with state.data() as data:  # type: ignore
         ctx = dict(data)
     await state.delete()
-    for key in ("time_options", "ida_day", "vuelta_day"):
+    for key in ("time_options", "ida_day", "vuelta_day", "ida_times", "vuelta_times",
+                "ida_tab", "vuelta_tab"):
         ctx.pop(key, None)
     await bot.send_message(message.chat.id, msg["searching"], reply_markup=ReplyKeyboardRemove())
     start_search_task(message.chat.id, ctx)

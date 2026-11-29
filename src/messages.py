@@ -48,6 +48,7 @@ user_messages = {
     "test_scheduled": "🧪 Vale, te mando un aviso de prueba dentro de {} segundos. Cierra Telegram o bloquea el móvil para ver cómo te llega.",
     "test_alert": "🧪 ESTO ES UNA PRUEBA, no hay plaza de verdad. Así te llegará el aviso:\n\n",
     "checking_time": "🔎 Compruebo qué trenes salen ese día…",
+    "pick_time_tabs": "Usa las flechas ◀ ▶ para pasar de los trenes de Renfe a los de Ouigo.",
     "loading_ouigo": "⏳ Buscando también los de Ouigo, aparecerán aquí en unos segundos…",
     "operators_question": "🚄 En esta ruta también hay trenes de Ouigo. ¿Cuáles vigilo?",
     "operators_invalid": "Pulsa uno de los botones para elegir qué trenes vigilo.",

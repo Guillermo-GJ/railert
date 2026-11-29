@@ -158,3 +158,25 @@ def test_times_keyboard_has_any_train_option():
 
 def test_describe_day():
     assert describe_day(date(2027, 3, 14)) == "domingo 14/03/2027"
+
+
+def test_times_split_by_company_with_arrows():
+    from calendar_kb import operator_times_keyboard
+    times = {"RENFE": ["07:30", "09:30"], "OUIGO": ["07:15"]}
+    kb = operator_times_keyboard("ida", times, "RENFE")
+    assert _callbacks(kb) == ["ida:tab:OUIGO", "noop", "ida:tab:OUIGO",
+                              "ida:time:07:30", "ida:time:09:30", "ida:time:any"]
+    assert "Renfe y Avlo (2)" in kb.keyboard[0][1].text and "1/2" in kb.keyboard[0][1].text
+
+    kb = operator_times_keyboard("ida", times, "OUIGO")
+    assert "ida:time:07:15" in _callbacks(kb) and "ida:time:07:30" not in _callbacks(kb)
+
+
+def test_times_tab_while_loading_and_single_company():
+    from calendar_kb import operator_times_keyboard
+    loading = operator_times_keyboard("vuelta", {"RENFE": ["08:00"], "OUIGO": None}, "OUIGO")
+    assert "⏳" in loading.keyboard[0][1].text
+    assert "vuelta:time:08:00" not in _callbacks(loading)
+
+    single = operator_times_keyboard("ida", {"RENFE": ["08:00"]}, "RENFE")
+    assert _callbacks(single) == ["ida:time:08:00", "ida:time:any"]  # no arrows

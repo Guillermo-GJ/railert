@@ -2,7 +2,7 @@
 
 import calendar
 from datetime import date
-from typing import List
+from typing import Dict, List, Optional
 
 from telebot.types import InlineKeyboardButton, InlineKeyboardMarkup
 
@@ -60,6 +60,44 @@ def times_keyboard(prefix: str, times: List[str]) -> InlineKeyboardMarkup:
     buttons = [InlineKeyboardButton(t, callback_data=f"{prefix}:time:{t}") for t in times]
     for i in range(0, len(buttons), 4):
         kb.row(*buttons[i:i + 4])
+    kb.row(InlineKeyboardButton("Cualquier tren ese día", callback_data=f"{prefix}:time:any"))
+    return kb
+
+
+OPERATOR_LABELS = {"RENFE": "Renfe y Avlo", "OUIGO": "Ouigo"}
+
+
+def operator_times_keyboard(prefix: str, times: Dict[str, Optional[List[str]]], tab: str
+                            ) -> InlineKeyboardMarkup:
+    """Train times split by company, one tab per company with arrows to move between them (like
+    the calendar months). `times[company]` is None while that company is still loading.
+
+    Callback data: '<prefix>:tab:<COMPANY>' to change tab, and the same time buttons as
+    times_keyboard.
+    """
+    companies = list(times)
+    if tab not in companies:
+        tab = companies[0]
+    shown = times[tab]
+    kb = InlineKeyboardMarkup(row_width=4)
+
+    if len(companies) > 1:
+        i = companies.index(tab)
+        previous, following = companies[i - 1], companies[(i + 1) % len(companies)]
+        label = OPERATOR_LABELS.get(tab, tab)
+        label += " ⏳" if shown is None else f" ({len(shown)})"
+        kb.row(InlineKeyboardButton("◀", callback_data=f"{prefix}:tab:{previous}"),
+               _noop(f"{label}  ·  {i + 1}/{len(companies)}"),
+               InlineKeyboardButton("▶", callback_data=f"{prefix}:tab:{following}"))
+
+    if shown is None:
+        kb.row(_noop("⏳ Cargando los trenes…"))
+    elif not shown:
+        kb.row(_noop("No hay trenes ese día"))
+    else:
+        buttons = [InlineKeyboardButton(t, callback_data=f"{prefix}:time:{t}") for t in shown]
+        for j in range(0, len(buttons), 4):
+            kb.row(*buttons[j:j + 4])
     kb.row(InlineKeyboardButton("Cualquier tren ese día", callback_data=f"{prefix}:time:any"))
     return kb
 
