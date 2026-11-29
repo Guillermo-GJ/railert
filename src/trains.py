@@ -11,8 +11,8 @@ from typing import List, Optional
 from urllib.parse import quote
 
 import ouigo
-from errors import OuigoUnavailable
-from models import StationRecord, TrainRideRecord
+from errors import InvalidTrainRideFilter, OuigoUnavailable
+from models import StationRecord, TrainRideFilter, TrainRideRecord
 from scraper import Scraper
 
 
@@ -80,6 +80,18 @@ class TrainSearch:
         """The last Ouigo trains seen, as not available: they still exist (so a search for an
         exact Ouigo train isn't dropped) but old data must never trigger an alert."""
         return [ride.model_copy(update={"available": False}) for ride in self._last_ouigo]
+
+
+def filter_rides(ride_filter: TrainRideFilter, trains: List[TrainRideRecord], search: TrainSearch
+                 ) -> List[TrainRideRecord]:
+    """The wanted trains with seats. If Ouigo couldn't be read in this check, a missing Ouigo
+    train isn't a wrong filter yet: wait for the next check instead of ending the search."""
+    try:
+        return ride_filter.filter_rides(trains)
+    except InvalidTrainRideFilter:
+        if search.complete:
+            raise
+        return []
 
 
 # Iryo stations, by Renfe station code. "X0000" is Iryo's "Madrid (all stations)".

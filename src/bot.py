@@ -27,7 +27,7 @@ from errors import InvalidDWRToken, InvalidTrainRideFilter
 from messages import user_messages as msg, get_tickets_message
 from models import TrainRideFilter, StationRecord
 import ouigo
-from trains import TrainSearch, iryo_link
+from trains import TrainSearch, filter_rides, iryo_link
 from validators import validate_station, validate_date, validate_float
 
 
@@ -689,17 +689,6 @@ async def get_max_duration(message: Message, state: StateContext):
     else:
         await state.add_data(max_duration_minutes=None if parsed.number == 0 else parsed.number)
         await begin_search(message, state)
-
-
-def filter_rides(ride_filter: TrainRideFilter, trains: list, search: TrainSearch) -> list:
-    """The wanted trains with seats. If Ouigo couldn't be read in this check, a missing Ouigo
-    train isn't a wrong filter yet: wait for the next check instead of ending the search."""
-    try:
-        return ride_filter.filter_rides(trains)
-    except InvalidTrainRideFilter:
-        if search.complete:
-            raise
-        return []
 
 
 async def search_trains(chat_id: int, ctx: Dict[str, Any]):

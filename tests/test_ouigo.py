@@ -14,7 +14,7 @@ import ouigo
 from errors import InvalidTrainRideFilter, OuigoBlocked
 from models import StationRecord, TrainRideFilter, TrainRideRecord
 from storage import load_json, STATIONS_PATH
-from trains import TrainSearch, iryo_link
+from trains import TrainSearch, filter_rides, iryo_link
 
 FIXTURE = Path(__file__).parent / "fixtures" / "ouigo_search.json"  # Madrid -> Valencia, 04/12/2026
 
@@ -204,7 +204,6 @@ def test_train_search_doesnt_wait_for_slow_ouigo(renfe):
 
 
 def test_bot_waits_instead_of_dropping_search_when_ouigo_missing():
-    from bot import filter_rides
     wanted = TrainRideFilter(origin=MADRID.name, destination=VALENCIA.name,
                              departure_date=datetime(2026, 12, 4, 7, 15), exact_time=True)
 
