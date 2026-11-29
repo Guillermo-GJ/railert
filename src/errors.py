@@ -16,3 +16,10 @@ class InvalidDWRToken(RenfeBotException):
 class InvalidTrainRideFilter(RenfeBotException):
     """Raise when the filter input by the user didn't return any result, available or not"""
     pass
+class OuigoUnavailable(RenfeBotException):
+    """Raise when Ouigo's trains can't be read right now (no browser, timeout...)"""
+    pass
+
+class OuigoBlocked(OuigoUnavailable):
+    """Raise when Ouigo answers with a block or a bot check. We stop, we never try to get past it"""
+    pass

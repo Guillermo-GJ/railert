@@ -32,6 +32,7 @@ class TrainRideRecord(BaseModel):
     )
 
     train_type: str = Field(description="Train type")
+    operator: str = Field(default="RENFE", description="Company running the train: RENFE or OUIGO")
 
     transfer_stations: List[str] = Field(
         default_factory=list,

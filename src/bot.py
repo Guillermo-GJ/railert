@@ -26,7 +26,8 @@ from config import get_bot_token
 from errors import InvalidDWRToken, InvalidTrainRideFilter
 from messages import user_messages as msg, get_tickets_message
 from models import TrainRideFilter, StationRecord
-from scraper import Scraper
+import ouigo
+from trains import TrainSearch, iryo_link
 from validators import validate_station, validate_date, validate_float
 
 
@@ -146,11 +147,19 @@ def renfe_link(origin: StationRecord, destination: StationRecord, day: datetime)
             f"&departure-date={day:%Y-%m-%d}")
 
 
-def buy_button(origin: StationRecord, destination: StationRecord, day: datetime
-               ) -> InlineKeyboardMarkup:
-    """Big button under the alert that opens the Renfe search for that trip."""
+def buy_button(origin: StationRecord, destination: StationRecord, day: datetime,
+               operators: set[str] | None = None) -> InlineKeyboardMarkup:
+    """Buttons under the alert that open the search for that trip on each company's website:
+    one per company with free seats, plus Iryo's page (the bot can't watch Iryo)."""
+    operators = operators or {"RENFE"}
     kb = InlineKeyboardMarkup()
-    kb.row(InlineKeyboardButton("🎟️ Abrir en Renfe", url=renfe_link(origin, destination, day)))
+    if "RENFE" in operators:
+        kb.row(InlineKeyboardButton("🎟️ Abrir en Renfe", url=renfe_link(origin, destination, day)))
+    if "OUIGO" in operators and ouigo.serves_route(origin, destination):
+        kb.row(InlineKeyboardButton("🎟️ Abrir en Ouigo",
+                                    url=ouigo.search_link(origin, destination, day)))
+    if (iryo := iryo_link(origin, destination, day)) is not None:
+        kb.row(InlineKeyboardButton("👀 Mirar también en Iryo", url=iryo))
     return kb
 
 
@@ -456,7 +465,7 @@ async def ask_train_time(chat_id: int, state: StateContext, prefix: str, day: da
     times: list[str] = []
     try:
         when = datetime(day.year, day.month, day.day)
-        trains = await asyncio.to_thread(Scraper(origin, destination, when).get_trainrides)
+        trains = await asyncio.to_thread(TrainSearch(origin, destination, when).get_trainrides)
         times = sorted({f"{t.departure_time:%H:%M}" for t in trains
                         if t.departure_time.date() == day and t.origin == origin.name})
     except Exception as e:  # Renfe failing: the user can still type a time
@@ -546,7 +555,7 @@ async def check_exact_time(chat_id: int, state: StateContext, ctx: Dict[str, Any
     wanted: datetime = ctx["departure_date"]
     await bot.send_message(chat_id, msg["checking_time"], reply_markup=ReplyKeyboardRemove())
     try:
-        scraper = Scraper(ctx["origin"], ctx["destination"], wanted)
+        scraper = TrainSearch(ctx["origin"], ctx["destination"], wanted)
         trains = await asyncio.to_thread(scraper.get_trainrides)
     except Exception as e:  # Renfe failing now: don't block the search because of the check
         print(f"No he podido comprobar los horarios: {e!r}")
@@ -682,6 +691,17 @@ async def get_max_duration(message: Message, state: StateContext):
         await begin_search(message, state)
 
 
+def filter_rides(ride_filter: TrainRideFilter, trains: list, search: TrainSearch) -> list:
+    """The wanted trains with seats. If Ouigo couldn't be read in this check, a missing Ouigo
+    train isn't a wrong filter yet: wait for the next check instead of ending the search."""
+    try:
+        return ride_filter.filter_rides(trains)
+    except InvalidTrainRideFilter:
+        if search.complete:
+            raise
+        return []
+
+
 async def search_trains(chat_id: int, ctx: Dict[str, Any]):
     """Checks Renfe every minute until the wanted trains have seats, then tells the user."""
     print(f"[{chat_id}] Empiezo a buscar: {describe_search(ctx)}")
@@ -691,10 +711,10 @@ async def search_trains(chat_id: int, ctx: Dict[str, Any]):
     departure_done = ctx.get("departure_done", False)
     return_done = ctx.get("return_done", False) or ctx.get("return_date") is None
 
-    scraper = Scraper(ctx["origin"],
-                      ctx["destination"],
-                      ctx["departure_date"],
-                      ctx.get("return_date"))
+    scraper = TrainSearch(ctx["origin"],
+                          ctx["destination"],
+                          ctx["departure_date"],
+                          ctx.get("return_date"))
 
     departure_filter = TrainRideFilter(origin=ctx["origin"].name,
                                        destination=ctx["destination"].name,
@@ -730,7 +750,7 @@ async def search_trains(chat_id: int, ctx: Dict[str, Any]):
                 await asyncio.sleep(60)
                 continue
             if not departure_done:
-                departure_trains = departure_filter.filter_rides(trains)
+                departure_trains = filter_rides(departure_filter, trains, scraper)
                 departure_done = len(departure_trains) > 0
                 status["last_result"] = ("¡hay plaza!" if departure_done
                                          else "sigue completo, sin plazas")
@@ -743,9 +763,11 @@ async def search_trains(chat_id: int, ctx: Dict[str, Any]):
                                                                ctx["destination"]),
                                            reply_markup=buy_button(ctx["origin"],
                                                                    ctx["destination"],
-                                                                   ctx["departure_date"]))
+                                                                   ctx["departure_date"],
+                                                                   {t.operator for t in
+                                                                    departure_trains}))
             if not return_done:
-                return_trains = return_filter.filter_rides(trains)
+                return_trains = filter_rides(return_filter, trains, scraper)
                 return_done = len(return_trains) > 0
                 if return_done:
                     ctx["return_done"] = True
@@ -756,7 +778,9 @@ async def search_trains(chat_id: int, ctx: Dict[str, Any]):
                                                                ctx["origin"]),
                                            reply_markup=buy_button(ctx["destination"],
                                                                    ctx["origin"],
-                                                                   ctx["return_date"]))
+                                                                   ctx["return_date"],
+                                                                   {t.operator for t in
+                                                                    return_trains}))
             if not return_done or not departure_done:
                 await asyncio.sleep(60)
         finished = True

@@ -47,7 +47,7 @@ user_messages = {
     "status_failing": "⚠️ Llevo {} intentos seguidos sin poder consultar Renfe. Sigo intentándolo.",
     "test_scheduled": "🧪 Vale, te mando un aviso de prueba dentro de {} segundos. Cierra Telegram o bloquea el móvil para ver cómo te llega.",
     "test_alert": "🧪 ESTO ES UNA PRUEBA, no hay plaza de verdad. Así te llegará el aviso:\n\n",
-    "checking_time": "🔎 Compruebo en Renfe qué trenes salen ese día…",
+    "checking_time": "🔎 Compruebo en Renfe y Ouigo qué trenes salen ese día…",
     "time_found": "✅ Hay un tren a las {}. Vigilaré solo ese.",
     "time_not_found": "No sale ningún tren a las {}. Los más cercanos ese día son:\n{}\n\nPulsa la hora del que quieras vigilar.",
     "time_pick_invalid": "Elige una de las horas de los botones, o escribe la hora de un tren de ese día ({}).",
@@ -65,5 +65,8 @@ def get_tickets_message(trains: List[TrainRideRecord], origin: StationRecord, de
     )
     for train in trains:
         message += str(train)
-    message += "\nPulsa el botón para abrirlo en Renfe (marca «Solo ida» y busca). ¡Corre, que vuela!"
+    if any(train.operator == "RENFE" for train in trains):
+        message += "\nPulsa el botón para abrirlo (en Renfe marca «Solo ida» y busca). ¡Corre, que vuela!"
+    else:
+        message += "\nPulsa el botón para abrirlo en Ouigo. ¡Corre, que vuela!"
     return message

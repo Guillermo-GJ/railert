@@ -2,7 +2,7 @@
 
 # 🚆 renfe-bot
 
-**Te avisa por Telegram en cuanto queda libre una plaza en el tren de Renfe que quieres.**
+**Te avisa por Telegram en cuanto queda libre una plaza en el tren de Renfe u Ouigo que quieres.**
 
 [![CI](https://github.com/Guillermo-GJ/renfe-bot/actions/workflows/ci.yml/badge.svg)](https://github.com/Guillermo-GJ/renfe-bot/actions/workflows/ci.yml)
 ![Python](https://img.shields.io/badge/python-3.12%20%7C%203.13%20%7C%203.14-blue)
@@ -33,6 +33,9 @@ móvil en cuanto hay sitio, con un botón que te lleva directo a la compra.
 
 ## ✨ Qué hace
 
+- 🚄 **Renfe (con Avlo) y Ouigo a la vez**: en las rutas de Ouigo vigila los dos y te avisa del
+  primero que tenga sitio, con un botón para cada web. Si la ruta la hace Iryo, añade un enlace a su
+  búsqueda ya rellenada (Iryo bloquea las consultas automáticas, así que no se vigila).
 - 🎯 **Vigila un tren concreto** (por ejemplo, solo el de las 09:30) o **cualquier tren desde una hora**.
 - 📅 **Calendario** para elegir el día y **botones con las horas reales** de los trenes de ese día.
 - 🔤 **Entiende lo que escribes**: `cordoba` → Córdoba, `zaragoza` → te ofrece Zaragoza-Delicias, Zaragoza Goya…,
@@ -75,8 +78,13 @@ git clone https://github.com/Guillermo-GJ/renfe-bot.git
 cd renfe-bot
 python3 -m venv .venv
 .venv/bin/pip install -r requirements.txt
+.venv/bin/playwright install --with-deps chromium   # navegador para Ouigo (pide sudo)
 PYTHONPATH=src .venv/bin/python src/bot.py
 ```
+
+Si `playwright install` no funciona en tu sistema, vale con tener **Google Chrome** instalado: el
+bot lo usa si no encuentra el de Playwright. Sin ninguno de los dos, el bot sigue vigilando Renfe
+y simplemente se salta Ouigo.
 
 La primera vez te pedirá el token y lo guardará en `config.ini` (que no se sube a git).
 Después, abre tu bot en Telegram y escribe `/buscar`.
@@ -87,6 +95,7 @@ Después, abre tu bot en Telegram y escribe `/buscar`.
 ```bat
 python -m venv .venv
 .venv\Scripts\pip install -r requirements.txt
+.venv\Scripts\playwright install chromium
 set PYTHONPATH=src
 .venv\Scripts\python src\bot.py
 ```
@@ -148,8 +157,10 @@ pull request.
 
 ## ⚠️ Aviso
 
-Proyecto personal, **sin relación con Renfe**. Usa la web pública de Renfe para consultar
-disponibilidad y **no compra ni reserva nada**: solo te avisa. Consulta una vez por minuto por
+Proyecto personal, **sin relación con Renfe, Ouigo ni Iryo**. Usa sus webs públicas para consultar
+disponibilidad y **no compra ni reserva nada**: solo te avisa. Para Ouigo abre su página pública de
+búsqueda en un navegador sin pantalla, igual que la abrirías tú; si Ouigo muestra una verificación
+antibots, se para y no intenta saltársela. Consulta una vez por minuto por
 búsqueda; úsalo con cabeza. Si Renfe cambia su web, el bot puede dejar de funcionar hasta que se
 actualice.
 
@@ -158,7 +169,10 @@ actualice.
 Basado en [**renfe-bot** de emartinez-dev](https://github.com/emartinez-dev/renfe-bot), que hizo
 el trabajo duro de entender cómo consulta Renfe sus trenes. Este proyecto parte de su código y añade el calendario, la
 vigilancia de un tren exacto, las sugerencias de estaciones, `/repetir`, `/estado`, `/prueba`, el
-guardado de búsquedas y el despliegue en servidor.
+guardado de búsquedas, Ouigo y el despliegue en servidor.
+
+La forma de leer los trenes de Ouigo y el enlace de Iryo se basan en
+[**ouigo-iryo** de zheng2026](https://github.com/zheng2026/ouigo-iryo) (MIT).
 
 Licencia [MIT](LICENSE).
 
@@ -169,6 +183,7 @@ Licencia [MIT](LICENSE).
 **renfe-bot** is a Telegram bot that watches sold-out trains of Renfe (Spain's railway operator)
 and messages you as soon as a seat frees up, with a button that opens the booking page.
 
+- Watches **Renfe (incl. Avlo) and Ouigo** together; adds a prefilled Iryo link on Iryo routes.
 - Watch an **exact train** or any train from a given time; pick the day on a **calendar** and the
   time among the **real departures** of that day.
 - Fuzzy station names with suggestions, natural-language dates (in Spanish or English).
@@ -179,6 +194,7 @@ Quick start: create a bot with [@BotFather](https://t.me/botfather), then
 
 ```bash
 pip install -r requirements.txt
+playwright install --with-deps chromium   # browser used to read Ouigo's trains
 PYTHONPATH=src python src/bot.py   # asks for the token the first time
 ```
 
