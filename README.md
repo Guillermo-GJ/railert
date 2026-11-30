@@ -4,7 +4,7 @@
 
 **Te avisa por Telegram en cuanto queda libre una plaza en el tren de Renfe u Ouigo que quieres.**
 
-[![CI](https://github.com/Guillermo-GJ/renfe-bot/actions/workflows/ci.yml/badge.svg)](https://github.com/Guillermo-GJ/renfe-bot/actions/workflows/ci.yml)
+[![CI](https://github.com/Guillermo-GJ/railert/actions/workflows/ci.yml/badge.svg)](https://github.com/Guillermo-GJ/railert/actions/workflows/ci.yml)
 ![Python](https://img.shields.io/badge/python-3.12%20%7C%203.13%20%7C%203.14-blue)
 ![Plataformas](https://img.shields.io/badge/Linux%20%7C%20macOS%20%7C%20Windows-lightgrey)
 [![Licencia: MIT](https://img.shields.io/badge/licencia-MIT-green)](LICENSE)
@@ -79,7 +79,7 @@ Necesitas **Python 3.12 o superior** y una cuenta de **Telegram**.
 ### 2. Instala y arranca
 
 ```bash
-git clone https://github.com/Guillermo-GJ/renfe-bot.git
+git clone https://github.com/Guillermo-GJ/railert.git
 cd renfe-bot
 python3 -m venv .venv
 .venv/bin/pip install -r requirements.txt
@@ -173,7 +173,7 @@ PYTHONPATH=src .venv/bin/python -m pytest tests --ignore=tests/integration
 | `src/validators.py`, `src/storage.py` | Estaciones (con sugerencias) y fechas |
 | `src/models.py` | Trenes y filtros (incluido el de hora exacta) |
 
-¿Ideas o fallos? Abre una [issue](https://github.com/Guillermo-GJ/renfe-bot/issues) o manda un
+¿Ideas o fallos? Abre una [issue](https://github.com/Guillermo-GJ/railert/issues) o manda un
 pull request.
 
 ## ⚠️ Aviso
