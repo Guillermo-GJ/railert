@@ -80,7 +80,7 @@ Necesitas **Python 3.12 o superior** y una cuenta de **Telegram**.
 
 ```bash
 git clone https://github.com/Guillermo-GJ/railert.git
-cd renfe-bot
+cd railert
 python3 -m venv .venv
 .venv/bin/pip install -r requirements.txt
 .venv/bin/playwright install --with-deps chromium   # navegador para Ouigo (pide sudo)
