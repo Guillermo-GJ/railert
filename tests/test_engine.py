@@ -8,7 +8,7 @@ import pytest
 import requests
 
 from db import ACTIVE, CANCELLED, EXPIRED, FAILED, FOUND, Database
-from engine import FAILURES_TO_WARN, AlertEngine, query_key
+from engine import FAILURES_TO_WARN, AlertEngine, check_interval_s, query_key
 from errors import InvalidDWRToken
 from models import StationRecord, TrainRideRecord
 
@@ -82,7 +82,9 @@ def setup(db):
     FakeSearch.created = []
     FakeSearch.results = [ride(available=False)]
     notifier = FakeNotifier()
-    engine = AlertEngine(db, {"telegram": notifier}, search_factory=FakeSearch)
+    # The day before the trip: near trips are checked on every pass
+    engine = AlertEngine(db, {"telegram": notifier}, search_factory=FakeSearch,
+                         clock=lambda: DAY - timedelta(days=1))
     return db, engine, notifier
 
 
@@ -161,6 +163,7 @@ def test_round_trip_waits_for_both_legs(setup):
 
     FakeSearch.results = [ride(hour=17, minute=30, available=True, origin=ZARAGOZA,
                                destination=MADRID, day=back)]
+    engine.clock = lambda: back - timedelta(days=1)  # the return is now near: checked each pass
     asyncio.run(engine.check_once())
     assert notifier.events[-1] == ("found", alert_id, "vuelta", [17])
     assert db.get_alert(alert_id).status == FOUND
@@ -267,3 +270,48 @@ def test_database_is_shared_between_processes(tmp_path):
     assert [a.id for a in bot_side.active_alerts()] == [alert_id]
     bot_side.close()
     web_side.close()
+
+
+# ---------- Far-away trips are checked less often ----------
+
+def test_check_interval_by_days_left():
+    today = DAY.date()
+    assert check_interval_s(search_ctx(), today) == 0                              # today
+    assert check_interval_s(search_ctx(), today - timedelta(days=1)) == 0          # tomorrow
+    assert check_interval_s(search_ctx(), today - timedelta(days=2)) == 5 * 60
+    assert check_interval_s(search_ctx(), today - timedelta(days=29)) == 5 * 60
+    assert check_interval_s(search_ctx(), today - timedelta(days=30)) == 15 * 60
+    # Outward train already found: the return day is what counts
+    back = search_ctx(departure_done=True, return_date=DAY + timedelta(days=40))
+    assert check_interval_s(back, today) == 15 * 60
+
+
+def test_far_away_trip_is_checked_every_fifteen_minutes(db):
+    FakeSearch.created = []
+    FakeSearch.results = [ride(available=False)]
+    now = [DAY - timedelta(days=60)]
+    engine = AlertEngine(db, {"telegram": FakeNotifier()}, search_factory=FakeSearch,
+                         clock=lambda: now[0])
+    db.create_alert(db.telegram_user(1), search_ctx())
+    asyncio.run(engine.check_once())  # a new alert is checked at once
+    for minutes in (1, 5, 14):
+        now[0] = DAY - timedelta(days=60) + timedelta(minutes=minutes)
+        asyncio.run(engine.check_once())
+    assert FakeSearch.created[0].calls == 1
+    now[0] = DAY - timedelta(days=60) + timedelta(minutes=15)
+    asyncio.run(engine.check_once())
+    assert FakeSearch.created[0].calls == 2
+
+
+def test_a_failed_check_is_retried_on_the_next_pass(db):
+    FakeSearch.created = []
+    FakeSearch.results = requests.ConnectionError()
+    now = [DAY - timedelta(days=60)]
+    engine = AlertEngine(db, {"telegram": FakeNotifier()}, search_factory=FakeSearch,
+                         clock=lambda: now[0])
+    db.create_alert(db.telegram_user(1), search_ctx())
+    asyncio.run(engine.check_once())
+    FakeSearch.results = [ride(available=False)]
+    now[0] += timedelta(minutes=1)
+    asyncio.run(engine.check_once())
+    assert FakeSearch.created[0].calls == 2

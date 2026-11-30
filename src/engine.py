@@ -1,6 +1,8 @@
-"""The alert engine: checks every active alert once a minute and tells its owner when there are
-seats. Alerts that need the same query (same route, days and companies) share one query, so
-many users watching the same train cost the same as one.
+"""The alert engine: checks the active alerts and tells their owners when there are seats.
+Alerts that need the same query (same route, days and companies) share one query, so many
+users watching the same train cost the same as one. Trips that are still far away are checked
+less often (see `check_interval_s`): seats rarely free up weeks ahead, and it means far fewer
+requests to the companies.
 
 The engine doesn't know about Telegram or the web: it calls a Notifier, and each channel
 implements one.
@@ -8,7 +10,7 @@ implements one.
 
 import asyncio
 from dataclasses import dataclass, field
-from datetime import datetime
+from datetime import date, datetime
 from typing import Any, Callable, Dict, List, Optional, Protocol, Tuple
 
 import requests
@@ -21,6 +23,9 @@ from trains import ALL_OPERATORS, TrainSearch, booking_links, filter_rides
 CHECK_EVERY_S = 60
 FAILURES_TO_WARN = 10  # consecutive failed checks (~10 minutes) before telling the user
 MAX_PARALLEL_QUERIES = 4
+# How often a query is repeated, by days left until the trip: (less than N days, every S seconds)
+SPACING = ((2, 0), (30, 5 * 60))  # 0 = on every pass of the engine (once a minute)
+FAR_AWAY_EVERY_S = 15 * 60
 
 
 class Notifier(Protocol):
@@ -41,6 +46,17 @@ class Notifier(Protocol):
 
 
 QueryKey = Tuple[str, str, str, Optional[str], Tuple[str, ...]]
+
+
+def check_interval_s(ctx: Dict[str, Any], today: date) -> int:
+    """Seconds between two checks of this alert's query: every minute if the trip is today or
+    tomorrow, every 5 minutes if it's within a month, every 15 minutes beyond that."""
+    pending = ctx.get("return_date") if ctx.get("departure_done") else ctx["departure_date"]
+    days = ((pending or ctx["departure_date"]).date() - today).days
+    for under, every in SPACING:
+        if days < under:
+            return every
+    return FAR_AWAY_EVERY_S
 
 
 def query_key(ctx: Dict[str, Any]) -> QueryKey:
@@ -64,13 +80,16 @@ class AlertStatus:
 class AlertEngine:
     def __init__(self, db: Database, notifiers: Dict[str, Notifier],
                  search_factory: Callable[..., Any] = TrainSearch,
-                 check_every_s: float = CHECK_EVERY_S):
+                 check_every_s: float = CHECK_EVERY_S,
+                 clock: Callable[[], datetime] = datetime.now):
         self.db = db
         self.notifiers = notifiers
         self.search_factory = search_factory
         self.check_every_s = check_every_s
         self.status: Dict[int, AlertStatus] = {}
         self._searches: Dict[QueryKey, Any] = {}
+        self._last_checked: Dict[QueryKey, datetime] = {}
+        self.clock = clock
         self._wake = asyncio.Event()
         self._limit = asyncio.Semaphore(MAX_PARALLEL_QUERIES)
 
@@ -101,11 +120,25 @@ class AlertEngine:
         # Forget queries and statuses nobody needs any more
         for key in set(self._searches) - set(groups):
             del self._searches[key]
+        for key in set(self._last_checked) - set(groups):
+            del self._last_checked[key]
         active_ids = {a.id for a in alerts}
         for alert_id in set(self.status) - active_ids:
             del self.status[alert_id]
 
-        await asyncio.gather(*(self._check_group(key, group) for key, group in groups.items()))
+        now = self.clock()
+        due = {key: group for key, group in groups.items() if self._due(key, group, now)}
+        await asyncio.gather(*(self._check_group(key, group) for key, group in due.items()))
+
+    def _due(self, key: QueryKey, group: List[Alert], now: datetime) -> bool:
+        last = self._last_checked.get(key)
+        # A new alert (or one that failed last time) is checked at once
+        if last is None:
+            return True
+        # Its alerts can have different "done" states (one already found the outward train):
+        # the most urgent one decides
+        every = min(check_interval_s(a.ctx, now.date()) for a in group)
+        return (now - last).total_seconds() >= every
 
     async def _expire(self, alert: Alert) -> bool:
         if alert.expires_at is None or alert.expires_at > datetime.now():
@@ -126,6 +159,7 @@ class AlertEngine:
             try:
                 # The companies are queried with blocking code: run it outside the event loop
                 trains = await asyncio.to_thread(search.get_trainrides)
+                self._last_checked[key] = self.clock()
             except (requests.RequestException, AssertionError) as e:
                 # No internet or a website failing for a moment: try again next minute
                 print(f"Error consultando los trenes ({e!r}), lo reintento en el siguiente minuto")
