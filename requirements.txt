@@ -1,5 +1,4 @@
 # Dependencias probadas con Python 3.12, 3.13 y 3.14
-aiohttp==3.14.5
 annotated-types==0.8.0
 certifi==2026.11.20
 charset-normalizer==3.5.3
@@ -17,7 +16,6 @@ pluggy==1.7.0
 pydantic==2.14.4
 pydantic-core==2.50.5
 pygments==2.21.0
-pytelegrambotapi==4.37.1
 pytest==9.2.0
 pytest-cov==7.1.0
 pytest-mock==3.17.0
