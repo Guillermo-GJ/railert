@@ -177,8 +177,28 @@ class AlertEngine:
                     await self._notify(alert, "site_changed")
                 return
 
+        self._record(ctx, trains, search)
         for alert in group:
             await self._evaluate(alert, trains, search)
+
+    def _record(self, ctx: Dict[str, Any], trains: List[TrainRideRecord], search: Any) -> None:
+        """Keep what this check saw, for predictions. Never stops the alerts if it fails."""
+        complete = getattr(search, "complete", True)
+        origin, destination = ctx["origin"], ctx["destination"]
+        rows = []
+        for t in trains:
+            # Without fresh Ouigo data, its trains are old copies marked as full: don't store them
+            if t.operator == "OUIGO" and not complete:
+                continue
+            outward = t.origin == origin.name
+            rows.append(((origin if outward else destination).code,
+                         (destination if outward else origin).code,
+                         t.departure_time, t.operator, t.train_type,
+                         t.price, t.available, not t.not_on_sale_yet))
+        try:
+            self.db.record_trains(rows, self.clock())
+        except Exception as e:
+            print(f"No he podido guardar el historial de trenes: {e!r}")
 
     async def _evaluate(self, alert: Alert, trains: List[TrainRideRecord], search: Any) -> None:
         ctx = alert.ctx

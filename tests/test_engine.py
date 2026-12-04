@@ -315,3 +315,56 @@ def test_a_failed_check_is_retried_on_the_next_pass(db):
     now[0] += timedelta(minutes=1)
     asyncio.run(engine.check_once())
     assert FakeSearch.created[0].calls == 2
+
+
+# ---------- Train history ----------
+
+def test_history_only_stores_changes(db):
+    seen = [("A", "B", DAY, "RENFE", "AVE", 25.0, False, True)]
+    start = DAY - timedelta(days=10)
+    assert db.record_trains(seen, start) == 1
+    for minutes in range(1, 60):  # same state every minute: nothing new
+        assert db.record_trains(seen, start + timedelta(minutes=minutes)) == 0
+    assert db.record_trains([("A", "B", DAY, "RENFE", "AVE", 31.5, True, True)],
+                            start + timedelta(hours=2)) == 1
+    assert db.record_trains([("A", "B", DAY, "RENFE", "AVE", float("nan"), True, True)],
+                            start + timedelta(hours=3)) == 1
+    [train] = db.train_history("A", "B", DAY)
+    assert [(s["price"], s["available"]) for s in train["states"]] == [
+        (25.0, False), (31.5, True), (None, True)]
+    size = db.history_size()
+    assert size["trains"] == 1 and size["states"] == 3
+
+
+def test_history_survives_a_restart(tmp_path):
+    path = str(tmp_path / "h.sqlite3")
+    seen = [("A", "B", DAY, "RENFE", "AVE", 25.0, True, True)]
+    first = Database(path)
+    first.record_trains(seen, DAY - timedelta(days=1))
+    first.close()
+    again = Database(path)
+    assert again.record_trains(seen, DAY - timedelta(hours=20)) == 0
+    again.close()
+
+
+def test_engine_records_both_legs_and_skips_stale_ouigo(setup):
+    db, engine, _ = setup
+    back = DAY + timedelta(days=2)
+    ouigo = ride(hour=11).model_copy(update={"operator": "OUIGO", "train_type": "OUIGO"})
+    FakeSearch.results = [ride(available=False), ouigo,
+                          ride(hour=18, origin=ZARAGOZA, destination=MADRID, day=back,
+                               available=False)]
+    db.create_alert(db.telegram_user(1), search_ctx(return_date=back, exact_time=False,
+                                                    max_price=1))
+    asyncio.run(engine.check_once())
+    outward = db.train_history(MADRID.code, ZARAGOZA.code, DAY)
+    assert [t["operator"] for t in outward] == ["RENFE", "OUIGO"]
+    assert len(db.train_history(ZARAGOZA.code, MADRID.code, back)) == 1
+
+    # Ouigo couldn't be read: its old copy (marked full) mustn't look like a change
+    FakeSearch.created[0].complete = False
+    FakeSearch.results = [ride(available=False), ouigo.model_copy(update={"available": False})]
+    engine._last_checked.clear()
+    asyncio.run(engine.check_once())
+    [_, ouigo_seen] = db.train_history(MADRID.code, ZARAGOZA.code, DAY)
+    assert [s["available"] for s in ouigo_seen["states"]] == [True]

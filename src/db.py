@@ -11,7 +11,7 @@ import sqlite3
 import threading
 from dataclasses import dataclass
 from datetime import datetime
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 
 from pydantic import BaseModel
 
@@ -53,7 +53,34 @@ CREATE TABLE IF NOT EXISTS notifications (
 );
 CREATE INDEX IF NOT EXISTS notifications_pending ON notifications(channel, sent_at);
 CREATE INDEX IF NOT EXISTS notifications_by_user ON notifications(user_id, id);
+-- Train history, for predictions (when sales open, price trends, how fast trains fill up).
+-- Each train the engine sees is stored once; a new state row is only added when its price,
+-- seats or on-sale flag change, so a train checked every minute for weeks costs a few rows.
+CREATE TABLE IF NOT EXISTS seen_trains (
+    id INTEGER PRIMARY KEY,
+    origin TEXT NOT NULL,               -- station codes, in the direction of this train
+    destination TEXT NOT NULL,
+    departure TEXT NOT NULL,            -- YYYY-MM-DDTHH:MM
+    operator TEXT NOT NULL,
+    train_type TEXT NOT NULL,
+    first_seen TEXT NOT NULL,
+    last_seen TEXT NOT NULL,            -- updated at most once an hour if nothing changes
+    UNIQUE (origin, destination, departure, operator, train_type)
+);
+CREATE TABLE IF NOT EXISTS train_states (
+    train_id INTEGER NOT NULL REFERENCES seen_trains(id),
+    seen_at TEXT NOT NULL,              -- when this state was first seen
+    price REAL,                         -- euros, NULL if unknown
+    available INTEGER NOT NULL,         -- 1 if there were seats
+    on_sale INTEGER NOT NULL,           -- 0 if the company hadn't opened sales yet
+    PRIMARY KEY (train_id, seen_at)
+) WITHOUT ROWID;
 """
+
+# A train seen in a check: (origin code, destination code, departure, operator, train type,
+# price or None, available, on sale)
+TrainObservation = Tuple[str, str, datetime, str, str, Optional[float], bool, bool]
+LAST_SEEN_EVERY_S = 3600
 
 
 def serialize(ctx: Dict[str, Any]) -> str:
@@ -121,6 +148,8 @@ class Database:
         self._conn.execute("PRAGMA foreign_keys = ON")
         self._conn.executescript(SCHEMA)
         self._lock = threading.Lock()
+        # Last state stored per train id: (price, available, on_sale, last_seen written)
+        self._train_states: Dict[int, Tuple[Optional[float], bool, bool, datetime]] = {}
 
     def close(self) -> None:
         self._conn.close()
@@ -253,6 +282,86 @@ class Database:
         """A user's notifications newer than `after_id`, oldest first."""
         return self._notifications("user_id = ? AND id > ? ORDER BY id LIMIT ?",
                                    (user_id, after_id, limit))
+
+    # ---------- Train history ----------
+
+    def record_trains(self, observations: List[TrainObservation],
+                      now: Optional[datetime] = None) -> int:
+        """Store what a check saw. Only changes are written. Returns how many state rows were
+        added."""
+        now = now or datetime.now()
+        stamp = now.isoformat(timespec="seconds")
+        added = 0
+        with self._lock, self._conn:
+            for origin, destination, departure, operator, train_type, price, available, \
+                    on_sale in observations:
+                price = None if price is None or price != price else round(price, 2)
+                departure_text = departure.isoformat(timespec="minutes")
+                self._conn.execute(
+                    "INSERT OR IGNORE INTO seen_trains (origin, destination, departure, operator,"
+                    " train_type, first_seen, last_seen) VALUES (?, ?, ?, ?, ?, ?, ?)",
+                    (origin, destination, departure_text, operator, train_type, stamp, stamp))
+                train_id = self._conn.execute(
+                    "SELECT id FROM seen_trains WHERE origin = ? AND destination = ? AND "
+                    "departure = ? AND operator = ? AND train_type = ?",
+                    (origin, destination, departure_text, operator, train_type)).fetchone()["id"]
+
+                last = self._train_states.get(train_id)
+                if last is None:
+                    row = self._conn.execute(
+                        "SELECT price, available, on_sale FROM train_states WHERE train_id = ? "
+                        "ORDER BY seen_at DESC LIMIT 1", (train_id,)).fetchone()
+                    if row is not None:
+                        last = (row["price"], bool(row["available"]), bool(row["on_sale"]), now)
+
+                state = (price, bool(available), bool(on_sale))
+                if last is None or last[:3] != state:
+                    self._conn.execute(
+                        "INSERT OR REPLACE INTO train_states (train_id, seen_at, price, available,"
+                        " on_sale) VALUES (?, ?, ?, ?, ?)",
+                        (train_id, stamp, price, int(available), int(on_sale)))
+                    self._conn.execute("UPDATE seen_trains SET last_seen = ? WHERE id = ?",
+                                       (stamp, train_id))
+                    self._train_states[train_id] = (*state, now)
+                    added += 1
+                elif (now - last[3]).total_seconds() >= LAST_SEEN_EVERY_S:
+                    self._conn.execute("UPDATE seen_trains SET last_seen = ? WHERE id = ?",
+                                       (stamp, train_id))
+                    self._train_states[train_id] = (*state, now)
+        return added
+
+    def train_history(self, origin: str, destination: str, day: datetime
+                      ) -> List[Dict[str, Any]]:
+        """Every train of a route on a day, with its states in order."""
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT t.id, t.departure, t.operator, t.train_type, s.seen_at, s.price, "
+                "s.available, s.on_sale FROM seen_trains t JOIN train_states s "
+                "ON s.train_id = t.id WHERE t.origin = ? AND t.destination = ? AND "
+                "t.departure LIKE ? ORDER BY t.departure, t.id, s.seen_at",
+                (origin, destination, f"{day:%Y-%m-%d}T%")).fetchall()
+        trains: Dict[int, Dict[str, Any]] = {}
+        for r in rows:
+            train = trains.setdefault(r["id"], {
+                "departure": r["departure"], "operator": r["operator"],
+                "train_type": r["train_type"], "states": []})
+            train["states"].append({"seen_at": r["seen_at"], "price": r["price"],
+                                    "available": bool(r["available"]),
+                                    "on_sale": bool(r["on_sale"])})
+        return list(trains.values())
+
+    def history_size(self) -> Dict[str, int]:
+        """How big the train history is: trains, state rows and bytes on disk (approx.)."""
+        with self._lock:
+            trains = self._conn.execute("SELECT COUNT(*) FROM seen_trains").fetchone()[0]
+            states = self._conn.execute("SELECT COUNT(*) FROM train_states").fetchone()[0]
+            try:
+                size = self._conn.execute(
+                    "SELECT SUM(pgsize) FROM dbstat WHERE name IN ('seen_trains', 'train_states',"
+                    " 'sqlite_autoindex_seen_trains_1')").fetchone()[0] or 0
+            except sqlite3.OperationalError:  # SQLite built without the dbstat table
+                size = -1
+        return {"trains": trains, "states": states, "bytes": size}
 
     # ---------- Moving from the old JSON files ----------
 
