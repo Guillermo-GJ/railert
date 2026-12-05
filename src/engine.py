@@ -10,12 +10,12 @@ implements one.
 
 import asyncio
 from dataclasses import dataclass, field
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
 from typing import Any, Callable, Dict, List, Optional, Protocol, Tuple
 
 import requests
 
-from db import EXPIRED, FAILED, FOUND, Alert, Database
+from db import EXPIRED, FAILED, FOUND, Alert, Database, TrainObservation
 from errors import InvalidDWRToken, InvalidTrainRideFilter
 from models import StationRecord, TrainRideFilter, TrainRideRecord
 from trains import ALL_OPERATORS, TrainSearch, booking_links, filter_rides
@@ -75,6 +75,22 @@ class AlertStatus:
     last_check: Optional[datetime] = None
     last_result: str = "todavía no he consultado los trenes"
     failures: int = 0
+
+
+def observations(origin: StationRecord, destination: StationRecord,
+                 trains: List[TrainRideRecord], complete: bool = True) -> List[TrainObservation]:
+    """The trains of a query (both legs, if it had a return) as rows for the train history."""
+    rows = []
+    for t in trains:
+        # Without fresh Ouigo data, its trains are old copies marked as full: don't store them
+        if t.operator == "OUIGO" and not complete:
+            continue
+        outward = t.origin == origin.name
+        rows.append(((origin if outward else destination).code,
+                     (destination if outward else origin).code,
+                     t.departure_time, t.operator, t.train_type,
+                     t.price, t.available, not t.not_on_sale_yet))
+    return rows
 
 
 class AlertEngine:
@@ -183,20 +199,9 @@ class AlertEngine:
 
     def _record(self, ctx: Dict[str, Any], trains: List[TrainRideRecord], search: Any) -> None:
         """Keep what this check saw, for predictions. Never stops the alerts if it fails."""
-        complete = getattr(search, "complete", True)
-        origin, destination = ctx["origin"], ctx["destination"]
-        rows = []
-        for t in trains:
-            # Without fresh Ouigo data, its trains are old copies marked as full: don't store them
-            if t.operator == "OUIGO" and not complete:
-                continue
-            outward = t.origin == origin.name
-            rows.append(((origin if outward else destination).code,
-                         (destination if outward else origin).code,
-                         t.departure_time, t.operator, t.train_type,
-                         t.price, t.available, not t.not_on_sale_yet))
         try:
-            self.db.record_trains(rows, self.clock())
+            self.db.record_trains(observations(ctx["origin"], ctx["destination"], trains,
+                                               getattr(search, "complete", True)), self.clock())
         except Exception as e:
             print(f"No he podido guardar el historial de trenes: {e!r}")
 
@@ -269,6 +274,90 @@ class AlertEngine:
             print(f"[alerta {alert.id}] No he podido avisar ({event}): {e!r}")
 
 
+
+
+# Route watcher: how often each day is asked, by days left (less than N days, every S seconds)
+WATCH_SPACING = ((7, 2 * 3600), (30, 6 * 3600))
+WATCH_FAR_EVERY_S = 24 * 3600
+WATCH_DAYS_AHEAD = 120  # far enough to see when the companies open sales for a new date
+WATCH_PAUSE_S = 5  # between two queries: one at a time and slowly, to be gentle with the websites
+
+
+def watch_interval_s(days_left: int) -> int:
+    for under, every in WATCH_SPACING:
+        if days_left < under:
+            return every
+    return WATCH_FAR_EVERY_S
+
+
+Route = Tuple[StationRecord, StationRecord]
+
+
+class RouteWatcher:
+    """Watches some routes with no alert behind them, only to fill the train history (prices,
+    seats, when sales open) that predictions need. Each query asks for both directions of one day.
+    Near days are asked more often than far ones, one query at a time with a pause in between."""
+
+    def __init__(self, db: Database, routes: List[Route],
+                 search_factory: Callable[..., Any] = TrainSearch,
+                 days_ahead: int = WATCH_DAYS_AHEAD, pause_s: float = WATCH_PAUSE_S,
+                 clock: Callable[[], datetime] = datetime.now):
+        self.db = db
+        self.routes = routes
+        self.search_factory = search_factory
+        self.days_ahead = days_ahead
+        self.pause_s = pause_s
+        self.clock = clock
+        self._last: Dict[Tuple[str, str, date], datetime] = {}
+
+    def due(self) -> List[Tuple[StationRecord, StationRecord, date]]:
+        """What has to be asked now, nearest days first."""
+        now = self.clock()
+        today = now.date()
+        wanted = []
+        for offset in range(self.days_ahead + 1):
+            day = today + timedelta(days=offset)
+            for origin, destination in self.routes:
+                last = self._last.get((origin.code, destination.code, day))
+                if last is None or (now - last).total_seconds() >= watch_interval_s(offset):
+                    wanted.append((origin, destination, day))
+        # Forget days already gone
+        for key in [k for k in self._last if k[2] < today]:
+            del self._last[key]
+        return wanted
+
+    async def check_once(self) -> int:
+        """Ask everything that's due. Returns how many queries were made."""
+        done = 0
+        for origin, destination, day in self.due():
+            if done:
+                await asyncio.sleep(self.pause_s)
+            when = datetime.combine(day, datetime.min.time())
+            self._last[(origin.code, destination.code, day)] = self.clock()
+            done += 1
+            try:
+                search = self.search_factory(origin, destination, when, when)
+                trains = await asyncio.to_thread(search.get_trainrides)
+                self.db.record_trains(observations(origin, destination, trains,
+                                                   getattr(search, "complete", True)),
+                                      self.clock())
+            except asyncio.CancelledError:
+                raise
+            except Exception as e:  # a day without trains, a website failing...: go on
+                print(f"[vigía] {origin.name} - {destination.name} {day}: {e!r}")
+        return done
+
+    async def run(self) -> None:
+        while True:
+            try:
+                made = await self.check_once()
+            except asyncio.CancelledError:
+                raise
+            except Exception as e:
+                print(f"Error inesperado en el vigía de rutas: {e!r}")
+                made = 0
+            if not made:
+                await asyncio.sleep(60)
 
 
 class OutboxNotifier:

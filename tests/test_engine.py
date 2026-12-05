@@ -8,7 +8,8 @@ import pytest
 import requests
 
 from db import ACTIVE, CANCELLED, EXPIRED, FAILED, FOUND, Database
-from engine import FAILURES_TO_WARN, AlertEngine, check_interval_s, query_key
+from engine import (FAILURES_TO_WARN, AlertEngine, RouteWatcher, check_interval_s, query_key,
+                    watch_interval_s)
 from errors import InvalidDWRToken
 from models import StationRecord, TrainRideRecord
 
@@ -368,3 +369,33 @@ def test_engine_records_both_legs_and_skips_stale_ouigo(setup):
     asyncio.run(engine.check_once())
     [_, ouigo_seen] = db.train_history(MADRID.code, ZARAGOZA.code, DAY)
     assert [s["available"] for s in ouigo_seen["states"]] == [True]
+
+
+def test_watch_interval_by_days_left():
+    assert watch_interval_s(0) == 2 * 3600
+    assert watch_interval_s(10) == 6 * 3600
+    assert watch_interval_s(60) == 24 * 3600
+
+
+def test_route_watcher_fills_the_history_and_spaces_its_queries(db):
+    FakeSearch.created = []
+    back = ride(hour=18, origin=ZARAGOZA, destination=MADRID, available=False)
+    now = [DAY - timedelta(days=3)]
+    FakeSearch.results = [ride(day=DAY), back.model_copy(update={"departure_time": DAY.replace(hour=18)})]
+    watcher = RouteWatcher(db, [(MADRID, ZARAGOZA)], search_factory=FakeSearch, days_ahead=10,
+                           pause_s=0, clock=lambda: now[0])
+    assert asyncio.run(watcher.check_once()) == 11  # today and the next 10 days
+    assert len(db.train_history(MADRID.code, ZARAGOZA.code, DAY)) == 1
+    assert len(db.train_history(ZARAGOZA.code, MADRID.code, DAY)) == 1
+    now[0] += timedelta(hours=1)
+    assert asyncio.run(watcher.check_once()) == 0
+    now[0] += timedelta(hours=1)
+    assert asyncio.run(watcher.check_once()) == 7  # only the days less than a week away
+
+
+def test_route_watcher_goes_on_after_an_error(db):
+    FakeSearch.created = []
+    FakeSearch.results = requests.ConnectionError()
+    watcher = RouteWatcher(db, [(MADRID, ZARAGOZA)], search_factory=FakeSearch, days_ahead=2,
+                           pause_s=0, clock=lambda: DAY)
+    assert asyncio.run(watcher.check_once()) == 3
