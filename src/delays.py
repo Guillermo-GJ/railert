@@ -61,10 +61,15 @@ def parse_live_map(data: Dict[str, Any]) -> List[DelayObservation]:
             delay = int(str(train.get("ultRetraso")).strip()) * 60
         except ValueError:
             delay = None
+        try:
+            lat, lon = float(train["latitud"]), float(train["longitud"])
+        except (KeyError, TypeError, ValueError):
+            lat = lon = None
         rows.append(DelayObservation(
             train=number, source="mapa", delay_s=delay, stop=train.get("codEstSig"),
             product=train.get("codProduct"), origin=train.get("codOrigen"),
-            destination=train.get("codDestino")))
+            destination=train.get("codDestino"), lat=lat, lon=lon,
+            previous_stop=train.get("codEstAnt")))
     return rows
 
 
@@ -83,6 +88,10 @@ class DelayRecorder:
         self.fetcher = fetcher
         self.every_s = every_s
         self.clock = clock
+        # Trains running now, by number, from the live map's last read
+        self.live: Dict[str, DelayObservation] = {}
+        self.live_at: Optional[datetime] = None
+        self.cancelled: set = set()
 
     def check_once(self) -> int:
         """Returns how many changes were stored. A failing source doesn't stop the other one."""
@@ -94,6 +103,11 @@ class DelayRecorder:
                 print(f"[retrasos] No he podido leer {url}: {e!r}")
                 continue
             stored += self.db.record_delays(rows, self.clock())
+            if url == LIVE_MAP:
+                self.live = {o.train: o for o in rows if o.lat is not None}
+                self.live_at = self.clock()
+            else:
+                self.cancelled = {o.train for o in rows if o.cancelled}
         try:  # Renfe's service alerts, in the same minute
             self.db.record_renfe_alerts(parse_alerts(self.fetcher(ALERTS)), self.clock())
         except Exception as e:

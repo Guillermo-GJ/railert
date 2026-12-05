@@ -152,3 +152,28 @@ def test_renfe_alerts_are_added_once(db):
     assert alerts[0]["text"] == "Obras entre Madrid y Toledo" and alerts[0]["start"] == "1800000000"
     assert db.record_renfe_alerts(alerts, NOW) == 1
     assert db.record_renfe_alerts(alerts, NOW + timedelta(minutes=20)) == 0
+
+
+def test_recorder_keeps_where_each_train_is_now(db):
+    live = {"trenes": [{"codComercial": "299", "ultRetraso": "4", "codEstSig": "35200",
+                        "codEstAnt": "60000", "latitud": 40.1, "longitud": -3.2}]}
+    feeds = {GTFS_TRIP_UPDATES: GTFS, LIVE_MAP: live, ALERTS: ALERT_FEED}
+    recorder = DelayRecorder(db, fetcher=feeds.__getitem__, clock=lambda: NOW)
+    recorder.check_once()
+    now = recorder.live["00299"]
+    assert (now.lat, now.lon, now.previous_stop, now.stop, now.delay_s) == (40.1, -3.2, "60000", "35200", 240)
+    assert recorder.live_at == NOW and recorder.cancelled == {"13908"}
+
+
+def test_train_on_a_day_joins_timetable_delays_and_prices(db):
+    from db import TrainObservation
+    TimetableRecorder(db, downloader=lambda url: timetable_zip(), clock=lambda: NOW).check_once()
+    db.record_delays([DelayObservation("00299", "gtfs", 420)], NOW)
+    db.record_trains([TrainObservation("60000", "03216", NOW.replace(hour=9, minute=10), "RENFE",
+                                       "AVE", 25.0, True, True, ("00299",), "60000", "03216",
+                                       {"Básico": 25.0}, None, "")], NOW)
+    info = db.train_on("00299", "2027-03-14")
+    assert info["product"] == "AVE" and [s["stop"] for s in info["stops"]] == ["60000", "03216"]
+    assert info["delay_s"] == 420 and info["cancelled"] is False
+    assert info["fares"] == {"Básico": 25.0} and info["available"] is True
+    assert db.train_on("00299", "2027-03-15") is None  # not planned that day

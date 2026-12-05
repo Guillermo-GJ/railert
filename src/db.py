@@ -151,6 +151,10 @@ class DelayObservation:
     product: Optional[int] = None
     origin: Optional[str] = None
     destination: Optional[str] = None
+    # Only from Renfe's live map, kept in memory (not stored): where the train is now
+    lat: Optional[float] = None
+    lon: Optional[float] = None
+    previous_stop: Optional[str] = None
 
 
 # A train seen again within this time is the same run (it may have crossed midnight)
@@ -551,6 +555,43 @@ class Database:
                 "VALUES (?, ?, ?, ?)",
                 [(day, trip_id, trips[trip_id]["train"], stamp) for day, trip_id in runs])
             return self._conn.total_changes - before
+
+    def train_on(self, train: str, day: str) -> Optional[Dict[str, Any]]:
+        """Everything known about a train on a day: its planned stops (timetable), its delay
+        and cancellation (realtime feeds) and its latest prices and seats (searches).
+        None if the timetable doesn't have it that day."""
+        with self._lock:
+            trip = self._conn.execute(
+                "SELECT t.* FROM timetable_runs r JOIN timetable_trips t USING (trip_id) "
+                "WHERE r.train = ? AND r.day = ? LIMIT 1", (train, day)).fetchone()
+            if trip is None:
+                return None
+            stops = self._conn.execute(
+                "SELECT seq, stop, arrival, departure FROM timetable_stops WHERE trip_id = ? "
+                "ORDER BY seq", (trip["trip_id"],)).fetchall()
+            run = self._conn.execute(
+                "SELECT last_delay_s, max_delay_s, cancelled, last_seen FROM delay_trains "
+                "WHERE train = ? AND day = ?", (train, day)).fetchone()
+            seen = self._conn.execute(
+                "SELECT s.price, s.available, s.fares, s.seats_left, s.seen_at FROM seen_trains t "
+                "JOIN train_states s ON s.train_id = t.id WHERE (t.train_number = ? OR "
+                "t.train_number LIKE ? OR t.train_number LIKE ?) AND t.departure LIKE ? "
+                "ORDER BY s.seen_at DESC LIMIT 1",
+                (train, f"{train}+%", f"%+{train}", f"{day}T%")).fetchone()
+        return {
+            "train": train, "day": day, "product": trip["product"],
+            "stops": [{"stop": r["stop"], "arrival": r["arrival"], "departure": r["departure"]}
+                      for r in stops],
+            "delay_s": run["last_delay_s"] if run else None,
+            "max_delay_s": run["max_delay_s"] if run else None,
+            "cancelled": bool(run["cancelled"]) if run else False,
+            "delay_seen": run["last_seen"] if run else None,
+            "price": seen["price"] if seen else None,
+            "available": bool(seen["available"]) if seen else None,
+            "fares": json.loads(seen["fares"]) if seen and seen["fares"] else {},
+            "seats_left": seen["seats_left"] if seen else None,
+            "prices_seen": seen["seen_at"] if seen else None,
+        }
 
     def planned_runs(self, day: str) -> List[Dict[str, Any]]:
         with self._lock:
