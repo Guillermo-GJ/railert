@@ -100,6 +100,42 @@ CREATE TABLE IF NOT EXISTS delay_changes (
     stop TEXT,                          -- station it refers to (gtfs) or next station (mapa)
     PRIMARY KEY (train_id, source, seen_at)
 ) WITHOUT ROWID;
+-- Renfe's official long-distance timetable: each trip's stops once, and which day it runs
+CREATE TABLE IF NOT EXISTS timetable_trips (
+    trip_id TEXT PRIMARY KEY,           -- Renfe's id: train number, a digit and a date
+    train TEXT NOT NULL,                -- commercial number, five digits
+    product TEXT,                       -- AVE, AVLO, ALVIA, Intercity, MD...
+    origin TEXT,                        -- first and last station codes
+    destination TEXT,
+    departure TEXT,                     -- HH:MM:SS, may go past 24:00
+    arrival TEXT
+);
+CREATE TABLE IF NOT EXISTS timetable_stops (
+    trip_id TEXT NOT NULL REFERENCES timetable_trips(trip_id),
+    seq INTEGER NOT NULL,
+    stop TEXT NOT NULL,
+    arrival TEXT,
+    departure TEXT,
+    PRIMARY KEY (trip_id, seq)
+) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS timetable_runs (
+    day TEXT NOT NULL,                  -- YYYY-MM-DD
+    trip_id TEXT NOT NULL REFERENCES timetable_trips(trip_id),
+    train TEXT NOT NULL,
+    first_seen TEXT NOT NULL,           -- in which download it first appeared
+    PRIMARY KEY (day, trip_id)
+) WITHOUT ROWID;
+CREATE INDEX IF NOT EXISTS timetable_runs_by_train ON timetable_runs(train, day);
+-- Renfe's service alerts (works, incidents, changes), as they were published
+CREATE TABLE IF NOT EXISTS renfe_alerts (
+    id TEXT PRIMARY KEY,
+    text TEXT,
+    active_start TEXT,                  -- unix seconds, as Renfe gives them
+    active_end TEXT,
+    entities TEXT,                      -- JSON: routes, stops or trips it affects
+    first_seen TEXT NOT NULL,
+    last_seen TEXT NOT NULL             -- updated at most every 10 minutes
+);
 """
 
 # A train seen in a check: (origin code, destination code, departure, operator, train type,
@@ -488,6 +524,65 @@ class Database:
                 del self._delays[key]
         return added
 
+    def record_timetable(self, trips: Dict[str, Dict[str, Any]], runs: List[Tuple[str, str]],
+                         now: Optional[datetime] = None) -> int:
+        """Store a timetable download. Trips already stored are kept as they were; a planned run
+        that disappears from a later download stays (it may have been cancelled: the realtime
+        feeds say so). Returns how many runs are new."""
+        stamp = (now or datetime.now()).isoformat(timespec="seconds")
+        with self._lock, self._conn:
+            known = {r[0] for r in self._conn.execute("SELECT trip_id FROM timetable_trips")}
+            for trip_id, trip in trips.items():
+                if trip_id in known:
+                    continue
+                stops = trip["stops"]
+                self._conn.execute(
+                    "INSERT INTO timetable_trips (trip_id, train, product, origin, destination, "
+                    "departure, arrival) VALUES (?, ?, ?, ?, ?, ?, ?)",
+                    (trip_id, trip["train"], trip.get("product"),
+                     stops[0][1] if stops else None, stops[-1][1] if stops else None,
+                     stops[0][3] if stops else None, stops[-1][2] if stops else None))
+                self._conn.executemany(
+                    "INSERT OR IGNORE INTO timetable_stops (trip_id, seq, stop, arrival, departure)"
+                    " VALUES (?, ?, ?, ?, ?)", [(trip_id, *stop) for stop in stops])
+            before = self._conn.total_changes
+            self._conn.executemany(
+                "INSERT OR IGNORE INTO timetable_runs (day, trip_id, train, first_seen) "
+                "VALUES (?, ?, ?, ?)",
+                [(day, trip_id, trips[trip_id]["train"], stamp) for day, trip_id in runs])
+            return self._conn.total_changes - before
+
+    def planned_runs(self, day: str) -> List[Dict[str, Any]]:
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT r.day, t.* FROM timetable_runs r JOIN timetable_trips t USING (trip_id) "
+                "WHERE r.day = ? ORDER BY t.departure", (day,)).fetchall()
+        return [dict(r) for r in rows]
+
+    def record_renfe_alerts(self, alerts: List[Dict[str, Any]],
+                            now: Optional[datetime] = None) -> int:
+        """Store Renfe's alerts: new ones are added, the rest only get their last_seen moved
+        (at most every 10 minutes). Returns how many are new."""
+        now = now or datetime.now()
+        stamp = now.isoformat(timespec="seconds")
+        stale = datetime.fromtimestamp(now.timestamp() - DELAY_LAST_SEEN_EVERY_S
+                                       ).isoformat(timespec="seconds")
+        added = 0
+        with self._lock, self._conn:
+            for a in alerts:
+                cursor = self._conn.execute(
+                    "INSERT OR IGNORE INTO renfe_alerts (id, text, active_start, active_end, "
+                    "entities, first_seen, last_seen) VALUES (?, ?, ?, ?, ?, ?, ?)",
+                    (a["id"], a.get("text"), a.get("start"), a.get("end"),
+                     json.dumps(a.get("entities") or [], ensure_ascii=False), stamp, stamp))
+                if cursor.rowcount:
+                    added += 1
+                else:
+                    self._conn.execute("UPDATE renfe_alerts SET last_seen = ?, text = ?, "
+                                       "active_end = ? WHERE id = ? AND last_seen < ?",
+                                       (stamp, a.get("text"), a.get("end"), a["id"], stale))
+        return added
+
     def delays_of(self, train: str) -> List[Dict[str, Any]]:
         """Every run of a train, newest first, with its delay changes in order."""
         with self._lock:
@@ -507,7 +602,9 @@ class Database:
         with self._lock:
             runs = self._conn.execute("SELECT COUNT(*) FROM delay_trains").fetchone()[0]
             changes = self._conn.execute("SELECT COUNT(*) FROM delay_changes").fetchone()[0]
-        return {"runs": runs, "changes": changes}
+            planned = self._conn.execute("SELECT COUNT(*) FROM timetable_runs").fetchone()[0]
+            alerts = self._conn.execute("SELECT COUNT(*) FROM renfe_alerts").fetchone()[0]
+        return {"runs": runs, "changes": changes, "planned": planned, "alerts": alerts}
 
     def train_history(self, origin: str, destination: str, day: datetime
                       ) -> List[Dict[str, Any]]:

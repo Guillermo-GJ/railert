@@ -5,10 +5,16 @@ from datetime import datetime, timedelta
 import pytest
 
 from db import Database, DelayObservation
+from schedule import ALERTS, TimetableRecorder, parse_alerts, parse_timetable
 from delays import (GTFS_TRIP_UPDATES, LIVE_MAP, DelayRecorder, parse_live_map,
                     parse_trip_updates, train_number)
 
 NOW = datetime(2027, 3, 14, 9, 0)
+
+ALERT_FEED = {"entity": [{"id": "AVISO_1", "alert": {
+    "activePeriod": [{"start": "1800000000", "end": "1800086400"}],
+    "informedEntity": [{"stopId": "60000"}],
+    "descriptionText": {"translation": [{"text": "Obras entre Madrid y Toledo", "language": "es"}]}}}]}
 
 GTFS = {"entity": [
     {"tripUpdate": {"trip": {"tripId": "0029912027-03-14", "scheduleRelationship": "SCHEDULED"},
@@ -80,11 +86,13 @@ def test_recorder_goes_on_when_a_source_fails(db):
     def fetcher(url):
         if url == GTFS_TRIP_UPDATES:
             raise OSError("sin internet")
+        if url == ALERTS:
+            return ALERT_FEED
         assert url == LIVE_MAP
         return LIVE
     recorder = DelayRecorder(db, fetcher=fetcher, clock=lambda: NOW)
     assert recorder.check_once() == 2
-    assert db.delay_size() == {"runs": 2, "changes": 2}
+    assert db.delay_size() == {"runs": 2, "changes": 2, "planned": 0, "alerts": 1}
 
 
 def test_a_train_listed_twice_by_one_source_is_not_a_change_every_minute(db):
@@ -92,3 +100,55 @@ def test_a_train_listed_twice_by_one_source_is_not_a_change_every_minute(db):
     assert db.record_delays(twice, NOW) == 1
     assert db.record_delays(twice, NOW + timedelta(minutes=1)) == 0
     assert db.delays_of("00299")[0]["last_delay_s"] == 300
+
+
+def timetable_zip() -> bytes:
+    """A tiny GTFS like Renfe's, with its padded lines."""
+    import io, zipfile
+    pad = " " * 20
+    files = {
+        "calendar.txt": ["service_id,monday,tuesday,wednesday,thursday,friday,saturday,sunday,"
+                         "start_date,end_date",
+                         "S1,1,1,1,1,1,1,1,20270314,20270320",   # every day
+                         "S2,0,0,0,0,0,0,0,20270314,20270320"],  # only by exception
+        "calendar_dates.txt": ["service_id,date,exception_type",
+                               "S1,20270315,2", "S2,20270316,1"],
+        "routes.txt": ["route_id,agency_id,route_short_name", "R1,1071,AVE"],
+        "trips.txt": ["route_id,service_id,trip_id,trip_short_name",
+                      "R1,S1,0029912027-03-14,00299", "R1,S2,0510012027-03-16,05100"],
+        "stop_times.txt": ["trip_id,arrival_time,departure_time,stop_id,stop_sequence",
+                           "0029912027-03-14,9:10:00,9:10:00,60000,01",
+                           "0029912027-03-14,11:05:00,11:05:00,03216,02",
+                           "0510012027-03-16,23:30:00,23:30:00,17000,01",
+                           "0510012027-03-16,25:10:00,25:10:00,71801,02"],
+    }
+    out = io.BytesIO()
+    with zipfile.ZipFile(out, "w") as z:
+        for name, lines in files.items():
+            z.writestr(name, "\n".join(line + pad for line in lines) + "\n")
+    return out.getvalue()
+
+
+def test_timetable_runs_follow_the_calendar_and_its_exceptions():
+    timetable = parse_timetable(timetable_zip(), NOW.date(), days=4)
+    assert sorted(timetable["runs"]) == [
+        ("2027-03-14", "0029912027-03-14"), ("2027-03-16", "0029912027-03-14"),
+        ("2027-03-16", "0510012027-03-16"), ("2027-03-17", "0029912027-03-14")]
+    trip = timetable["trips"]["0029912027-03-14"]
+    assert trip["train"] == "00299" and trip["product"] == "AVE"
+    assert [s[1] for s in trip["stops"]] == ["60000", "03216"]
+
+
+def test_timetable_is_stored_once_per_trip_and_run(db):
+    recorder = TimetableRecorder(db, downloader=lambda url: timetable_zip(), clock=lambda: NOW)
+    assert recorder.check_once() == 7  # a week: 00299 every day but the 15th, plus 05100
+    assert recorder.check_once() == 0
+    [late] = [r for r in db.planned_runs("2027-03-16") if r["train"] == "05100"]
+    assert (late["origin"], late["destination"], late["arrival"]) == ("17000", "71801", "25:10:00")
+
+
+def test_renfe_alerts_are_added_once(db):
+    alerts = parse_alerts(ALERT_FEED)
+    assert alerts[0]["text"] == "Obras entre Madrid y Toledo" and alerts[0]["start"] == "1800000000"
+    assert db.record_renfe_alerts(alerts, NOW) == 1
+    assert db.record_renfe_alerts(alerts, NOW + timedelta(minutes=20)) == 0

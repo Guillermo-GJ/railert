@@ -4,6 +4,7 @@ gathered every minute from two public Renfe sources, for delay predictions:
 - the GTFS-Realtime feed of trip updates (Renfe's open data): delay in seconds and cancellations
 - the live map of trains (tiempo-real.largorecorrido.renfe.com): delay in minutes, train type,
   origin, destination and next station
+- Renfe's service alerts (works, incidents), stored with schedule.parse_alerts
 
 Only changes are stored (see Database.record_delays). Ouigo and Iryo don't publish their delays.
 """
@@ -15,6 +16,7 @@ from typing import Any, Callable, Dict, List, Optional
 import requests
 
 from db import Database, DelayObservation
+from schedule import ALERTS, parse_alerts
 
 GTFS_TRIP_UPDATES = "https://gtfsrt.renfe.com/trip_updates_LD.json"
 LIVE_MAP = "https://tiempo-real.largorecorrido.renfe.com/renfe-visor/flotaLD.json"
@@ -92,6 +94,10 @@ class DelayRecorder:
                 print(f"[retrasos] No he podido leer {url}: {e!r}")
                 continue
             stored += self.db.record_delays(rows, self.clock())
+        try:  # Renfe's service alerts, in the same minute
+            self.db.record_renfe_alerts(parse_alerts(self.fetcher(ALERTS)), self.clock())
+        except Exception as e:
+            print(f"[retrasos] No he podido leer los avisos: {e!r}")
         return stored
 
     async def run(self) -> None:
