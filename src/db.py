@@ -556,6 +556,16 @@ class Database:
                 [(day, trip_id, trips[trip_id]["train"], stamp) for day, trip_id in runs])
             return self._conn.total_changes - before
 
+    def train_number_at(self, origin: str, destination: str, departure: datetime) -> Optional[str]:
+        """The commercial number of the train leaving at that time on that route, as the train
+        history saw it (first leg if it has several). None if it hasn't been seen."""
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT train_number FROM seen_trains WHERE origin = ? AND destination = ? AND "
+                "departure = ? AND train_number IS NOT NULL ORDER BY last_seen DESC LIMIT 1",
+                (origin, destination, departure.isoformat(timespec="minutes"))).fetchone()
+        return row["train_number"].split("+")[0] if row else None
+
     def train_on(self, train: str, day: str) -> Optional[Dict[str, Any]]:
         """Everything known about a train on a day: its planned stops (timetable), its delay
         and cancellation (realtime feeds) and its latest prices and seats (searches).

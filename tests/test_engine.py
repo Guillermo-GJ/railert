@@ -436,3 +436,11 @@ def test_old_history_tables_get_the_new_columns(tmp_path):
     [train] = database.train_history("A", "B", DAY)
     assert train["train_number"] is None and train["states"][0]["fares"] == {}
     database.close()
+
+
+def test_train_number_at_a_time_comes_from_the_history(db):
+    from db import TrainObservation
+    seen = TrainObservation("A", "B", DAY, "RENFE", "AVE", 25.0, True, True, ("05064", "00299"))
+    db.record_trains([seen], DAY - timedelta(days=1))
+    assert db.train_number_at("A", "B", DAY) == "05064"
+    assert db.train_number_at("A", "B", DAY + timedelta(hours=1)) is None
