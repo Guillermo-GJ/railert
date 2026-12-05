@@ -11,7 +11,7 @@ import sqlite3
 import threading
 from dataclasses import dataclass
 from datetime import datetime
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, NamedTuple, Optional, Tuple
 
 from pydantic import BaseModel
 
@@ -121,7 +121,33 @@ class DelayObservation:
 SAME_RUN_S = 6 * 3600
 DELAY_LAST_SEEN_EVERY_S = 600
 
-TrainObservation = Tuple[str, str, datetime, str, str, Optional[float], bool, bool]
+class TrainObservation(NamedTuple):
+    """A train seen in a check, for the train history."""
+    origin: str                         # station codes of the query, in this train's direction
+    destination: str
+    departure: datetime
+    operator: str
+    train_type: str
+    price: Optional[float]
+    available: bool
+    on_sale: bool
+    train_numbers: Tuple[str, ...] = ()
+    from_station: Optional[str] = None  # the real stations (a query can be a whole city)
+    to_station: Optional[str] = None
+    fares: Optional[Dict[str, float]] = None
+    seats_left: Optional[int] = None
+    reason: Optional[str] = None        # Renfe's raw code for why it can't be bought
+
+
+# Columns added after the first version of these tables: (table, column, type)
+MIGRATIONS = (
+    ("seen_trains", "train_number", "TEXT"),     # numbers of every leg, joined with "+"
+    ("seen_trains", "from_station", "TEXT"),
+    ("seen_trains", "to_station", "TEXT"),
+    ("train_states", "fares", "TEXT"),           # JSON {fare name: price}
+    ("train_states", "seats_left", "INTEGER"),
+    ("train_states", "reason", "TEXT"),
+)
 LAST_SEEN_EVERY_S = 3600
 
 
@@ -189,6 +215,12 @@ class Database:
         self._conn.execute("PRAGMA busy_timeout = 10000")
         self._conn.execute("PRAGMA foreign_keys = ON")
         self._conn.executescript(SCHEMA)
+        for table, column, kind in MIGRATIONS:
+            columns = {r["name"] for r in self._conn.execute(f"PRAGMA table_info({table})")}
+            if column not in columns:
+                self._conn.execute(f"ALTER TABLE {table} ADD COLUMN {column} {kind}")
+        self._conn.execute("CREATE INDEX IF NOT EXISTS seen_trains_by_number "
+                           "ON seen_trains(train_number, departure)")
         self._lock = threading.Lock()
         # Last state stored per train id: (price, available, on_sale, last_seen written)
         self._train_states: Dict[int, Tuple[Optional[float], bool, bool, datetime]] = {}
@@ -337,38 +369,53 @@ class Database:
         stamp = now.isoformat(timespec="seconds")
         added = 0
         with self._lock, self._conn:
-            for origin, destination, departure, operator, train_type, price, available, \
-                    on_sale in observations:
-                price = None if price is None or price != price else round(price, 2)
-                departure_text = departure.isoformat(timespec="minutes")
+            for o in observations:
+                o = o if isinstance(o, TrainObservation) else TrainObservation(*o)
+                price = None if o.price is None or o.price != o.price else round(o.price, 2)
+                departure_text = o.departure.isoformat(timespec="minutes")
+                number = "+".join(o.train_numbers) or None
                 self._conn.execute(
                     "INSERT OR IGNORE INTO seen_trains (origin, destination, departure, operator,"
                     " train_type, first_seen, last_seen) VALUES (?, ?, ?, ?, ?, ?, ?)",
-                    (origin, destination, departure_text, operator, train_type, stamp, stamp))
-                train_id = self._conn.execute(
-                    "SELECT id FROM seen_trains WHERE origin = ? AND destination = ? AND "
-                    "departure = ? AND operator = ? AND train_type = ?",
-                    (origin, destination, departure_text, operator, train_type)).fetchone()["id"]
+                    (o.origin, o.destination, departure_text, o.operator, o.train_type, stamp,
+                     stamp))
+                row = self._conn.execute(
+                    "SELECT id, train_number, from_station, to_station FROM seen_trains WHERE "
+                    "origin = ? AND destination = ? AND departure = ? AND operator = ? AND "
+                    "train_type = ?",
+                    (o.origin, o.destination, departure_text, o.operator, o.train_type)
+                ).fetchone()
+                train_id = row["id"]
+                if (number, o.from_station, o.to_station) != (
+                        row["train_number"], row["from_station"], row["to_station"]) and number:
+                    self._conn.execute(
+                        "UPDATE seen_trains SET train_number = ?, from_station = ?, to_station = ?"
+                        " WHERE id = ?", (number, o.from_station, o.to_station, train_id))
 
+                fares = (json.dumps({k: round(v, 2) for k, v in sorted(o.fares.items())},
+                                    ensure_ascii=False) if o.fares else None)
+                state = (price, bool(o.available), bool(o.on_sale), fares, o.seats_left, o.reason)
                 last = self._train_states.get(train_id)
                 if last is None:
-                    row = self._conn.execute(
-                        "SELECT price, available, on_sale FROM train_states WHERE train_id = ? "
-                        "ORDER BY seen_at DESC LIMIT 1", (train_id,)).fetchone()
-                    if row is not None:
-                        last = (row["price"], bool(row["available"]), bool(row["on_sale"]), now)
+                    prev = self._conn.execute(
+                        "SELECT price, available, on_sale, fares, seats_left, reason FROM "
+                        "train_states WHERE train_id = ? ORDER BY seen_at DESC LIMIT 1",
+                        (train_id,)).fetchone()
+                    if prev is not None:
+                        last = (prev["price"], bool(prev["available"]), bool(prev["on_sale"]),
+                                prev["fares"], prev["seats_left"], prev["reason"], now)
 
-                state = (price, bool(available), bool(on_sale))
-                if last is None or last[:3] != state:
+                if last is None or last[:6] != state:
                     self._conn.execute(
                         "INSERT OR REPLACE INTO train_states (train_id, seen_at, price, available,"
-                        " on_sale) VALUES (?, ?, ?, ?, ?)",
-                        (train_id, stamp, price, int(available), int(on_sale)))
+                        " on_sale, fares, seats_left, reason) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                        (train_id, stamp, price, int(o.available), int(o.on_sale), fares,
+                         o.seats_left, o.reason))
                     self._conn.execute("UPDATE seen_trains SET last_seen = ? WHERE id = ?",
                                        (stamp, train_id))
                     self._train_states[train_id] = (*state, now)
                     added += 1
-                elif (now - last[3]).total_seconds() >= LAST_SEEN_EVERY_S:
+                elif (now - last[6]).total_seconds() >= LAST_SEEN_EVERY_S:
                     self._conn.execute("UPDATE seen_trains SET last_seen = ? WHERE id = ?",
                                        (stamp, train_id))
                     self._train_states[train_id] = (*state, now)
@@ -467,8 +514,9 @@ class Database:
         """Every train of a route on a day, with its states in order."""
         with self._lock:
             rows = self._conn.execute(
-                "SELECT t.id, t.departure, t.operator, t.train_type, s.seen_at, s.price, "
-                "s.available, s.on_sale FROM seen_trains t JOIN train_states s "
+                "SELECT t.id, t.departure, t.operator, t.train_type, t.train_number, "
+                "t.from_station, t.to_station, s.seen_at, s.price, s.available, s.on_sale, "
+                "s.fares, s.seats_left, s.reason FROM seen_trains t JOIN train_states s "
                 "ON s.train_id = t.id WHERE t.origin = ? AND t.destination = ? AND "
                 "t.departure LIKE ? ORDER BY t.departure, t.id, s.seen_at",
                 (origin, destination, f"{day:%Y-%m-%d}T%")).fetchall()
@@ -476,10 +524,13 @@ class Database:
         for r in rows:
             train = trains.setdefault(r["id"], {
                 "departure": r["departure"], "operator": r["operator"],
-                "train_type": r["train_type"], "states": []})
+                "train_type": r["train_type"], "train_number": r["train_number"],
+                "from_station": r["from_station"], "to_station": r["to_station"], "states": []})
             train["states"].append({"seen_at": r["seen_at"], "price": r["price"],
                                     "available": bool(r["available"]),
-                                    "on_sale": bool(r["on_sale"])})
+                                    "on_sale": bool(r["on_sale"]),
+                                    "fares": json.loads(r["fares"]) if r["fares"] else {},
+                                    "seats_left": r["seats_left"], "reason": r["reason"]})
         return list(trains.values())
 
     def history_size(self) -> Dict[str, int]:

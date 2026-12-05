@@ -74,6 +74,10 @@ def test_parse_search_fixture():
     assert first.price == 17.0  # cheapest fare (Esencial)
     assert first.available
     assert first.is_direct
+    # Extra details for the train history
+    assert first.train_numbers == ["06472"]
+    assert (first.from_station, first.to_station) == ("17000", "03216")
+    assert first.fares == {"Ouigo FULL": 34.0, "OUIGO Plus": 23.0, "OUIGO Esencial": 17.0}
 
 
 def test_parse_search_full_train_and_station_filter():

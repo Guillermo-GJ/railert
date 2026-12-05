@@ -1,7 +1,7 @@
 """This module contains the models used in the application"""
 
 from datetime import datetime, time
-from typing import List, Optional
+from typing import Dict, List, Optional
 
 from pydantic import BaseModel, Field
 
@@ -38,6 +38,22 @@ class TrainRideRecord(BaseModel):
         default_factory=list,
         description="Stations where a transfer is needed. Empty if the train ride is direct",
     )
+
+    # Extra details kept in the train history (for predictions). All optional.
+    train_numbers: List[str] = Field(
+        default_factory=list,
+        description="Commercial train numbers, one per leg (five digits, e.g. '05064')",
+    )
+    from_station: Optional[str] = Field(
+        default=None, description="Real departure station code (Renfe's, e.g. '17000')")
+    to_station: Optional[str] = Field(
+        default=None, description="Real arrival station code (Renfe's, e.g. '03216')")
+    fares: Dict[str, float] = Field(
+        default_factory=dict, description="Price of each fare still on sale, by its name")
+    seats_left: Optional[int] = Field(
+        default=None, description="Seats left, when the company says it (Ouigo, when few)")
+    unavailable_reason: Optional[str] = Field(
+        default=None, description="Renfe's raw code for why it can't be bought ('' = it can)")
 
     @property
     def is_direct(self) -> bool:

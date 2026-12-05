@@ -86,10 +86,11 @@ def observations(origin: StationRecord, destination: StationRecord,
         if t.operator == "OUIGO" and not complete:
             continue
         outward = t.origin == origin.name
-        rows.append(((origin if outward else destination).code,
-                     (destination if outward else origin).code,
-                     t.departure_time, t.operator, t.train_type,
-                     t.price, t.available, not t.not_on_sale_yet))
+        rows.append(TrainObservation(
+            (origin if outward else destination).code, (destination if outward else origin).code,
+            t.departure_time, t.operator, t.train_type, t.price, t.available,
+            not t.not_on_sale_yet, tuple(t.train_numbers), t.from_station, t.to_station,
+            t.fares, t.seats_left, t.unavailable_reason))
     return rows
 
 

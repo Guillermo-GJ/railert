@@ -399,3 +399,40 @@ def test_route_watcher_goes_on_after_an_error(db):
     watcher = RouteWatcher(db, [(MADRID, ZARAGOZA)], search_factory=FakeSearch, days_ahead=2,
                            pause_s=0, clock=lambda: DAY)
     assert asyncio.run(watcher.check_once()) == 3
+
+
+def test_history_keeps_train_numbers_fares_and_reasons(db):
+    from db import TrainObservation
+    seen = TrainObservation("A", "B", DAY, "RENFE", "AVLO", 9.0, True, True, ("05064",), "17000",
+                            "03216", {"Básica": 9.0, "Elige": 20.35}, None, "8")
+    assert db.record_trains([seen], DAY - timedelta(days=5)) == 1
+    assert db.record_trains([seen], DAY - timedelta(days=5, minutes=-1)) == 0
+    # The cheap fare sells out: same minimum price is gone, that's a change
+    gone = seen._replace(price=20.35, fares={"Elige": 20.35})
+    assert db.record_trains([gone], DAY - timedelta(days=4)) == 1
+    [train] = db.train_history("A", "B", DAY)
+    assert train["train_number"] == "05064" and train["from_station"] == "17000"
+    assert [s["fares"] for s in train["states"]] == [{"Básica": 9.0, "Elige": 20.35}, {"Elige": 20.35}]
+    assert train["states"][0]["reason"] == "8"
+
+
+def test_old_history_tables_get_the_new_columns(tmp_path):
+    import sqlite3
+    path = str(tmp_path / "old.sqlite3")
+    old = sqlite3.connect(path)
+    old.executescript("""
+        CREATE TABLE seen_trains (id INTEGER PRIMARY KEY, origin TEXT NOT NULL,
+            destination TEXT NOT NULL, departure TEXT NOT NULL, operator TEXT NOT NULL,
+            train_type TEXT NOT NULL, first_seen TEXT NOT NULL, last_seen TEXT NOT NULL,
+            UNIQUE (origin, destination, departure, operator, train_type));
+        CREATE TABLE train_states (train_id INTEGER NOT NULL, seen_at TEXT NOT NULL, price REAL,
+            available INTEGER NOT NULL, on_sale INTEGER NOT NULL,
+            PRIMARY KEY (train_id, seen_at)) WITHOUT ROWID;
+        INSERT INTO seen_trains VALUES (1, 'A', 'B', '2027-03-14T09:30', 'RENFE', 'AVE', 'x', 'x');
+        INSERT INTO train_states VALUES (1, '2027-03-01T10:00:00', 25.0, 1, 1);
+    """)
+    old.close()
+    database = Database(path)
+    [train] = database.train_history("A", "B", DAY)
+    assert train["train_number"] is None and train["states"][0]["fares"] == {}
+    database.close()

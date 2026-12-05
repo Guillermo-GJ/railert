@@ -153,3 +153,18 @@ def test_is_train_not_on_sale_yet():
 def test_sold_out_train_is_not_flagged_as_not_on_sale_yet():
     train = {"completo": True, "razonNoDisponible": "1", "tarifaMinima": None, "soloPlazaH": False}
     assert not Scraper._is_train_not_on_sale_yet(train)
+
+
+def test_extra_details_of_a_renfe_train():
+    train = {
+        "codigoEstacionOrigen": "17000", "codigoEstacionDestino": "03216", "razonNoDisponible": "8",
+        "trayectos": [{"cdgoTren": "5064"}, {"cdgoTren": "00299"}],
+        "tarifasDisponibles": [{"titulo": "Básica", "precioTarifa": "9,0"},
+                               {"titulo": "Elige", "precioTarifa": "20,35"},
+                               {"titulo": "Rara", "precioTarifa": None}],
+    }
+    details = Scraper._extra_details(train)
+    assert details["train_numbers"] == ["05064", "00299"]
+    assert (details["from_station"], details["to_station"]) == ("17000", "03216")
+    assert details["fares"] == {"Básica": 9.0, "Elige": 20.35}
+    assert details["unavailable_reason"] == "8"

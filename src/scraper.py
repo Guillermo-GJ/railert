@@ -105,10 +105,30 @@ class Scraper:
                     not_on_sale_yet=self._is_train_not_on_sale_yet(train),
                     train_type=train.get("tipoTrenUno", "N/A"),
                     transfer_stations=self._get_transfer_stations(train),
+                    **self._extra_details(train),
                 )
                 trains_records.append(train_record)
 
         return trains_records
+
+    @staticmethod
+    def _extra_details(train: Dict[str, Any]) -> Dict[str, Any]:
+        """Train numbers, real stations, price of each fare and why it can't be bought."""
+        legs = train.get("trayectos") or []
+        fares = {}
+        for fare in train.get("tarifasDisponibles") or []:
+            try:
+                fares[fare.get("titulo") or fare.get("codigoTarifa")] = float(
+                    str(fare["precioTarifa"]).replace(",", "."))
+            except (KeyError, TypeError, ValueError):
+                continue
+        return {
+            "train_numbers": [str(leg["cdgoTren"]).zfill(5) for leg in legs if leg.get("cdgoTren")],
+            "from_station": train.get("codigoEstacionOrigen") or None,
+            "to_station": train.get("codigoEstacionDestino") or None,
+            "fares": fares,
+            "unavailable_reason": train.get("razonNoDisponible"),
+        }
 
     @staticmethod
     def _is_train_available(train: Dict[str, Any]) -> bool:

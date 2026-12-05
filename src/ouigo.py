@@ -91,6 +91,12 @@ def search_link(origin: StationRecord, destination: StationRecord, day: datetime
                            date=f"{day:%Y-%m-%d}")
 
 
+def _renfe_code(uic: Optional[str]) -> Optional[str]:
+    """Ouigo uses UIC codes with the country first ('7117000'): Renfe's code is the rest."""
+    text = str(uic or "")
+    return text[2:] if len(text) == 7 and text.startswith("71") else (text or None)
+
+
 def parse_search(body: str | Dict[str, Any], origin: StationRecord, destination: StationRecord
                  ) -> List[TrainRideRecord]:
     """Ouigo's journeysearch response -> train rides named with the user's Renfe stations, so the
@@ -128,6 +134,13 @@ def parse_search(body: str | Dict[str, Any], origin: StationRecord, destination:
             train_type="OUIGO",
             operator="OUIGO",
             transfer_stations=[s["arrival_station"]["name"] for s in segments[:-1]],
+            train_numbers=[str(s["service_name"]).zfill(5) for s in segments
+                           if str(s.get("service_name") or "").isdigit()],
+            from_station=_renfe_code(departure_station.get("_u_i_c_station_code")),
+            to_station=_renfe_code(arrival_station.get("_u_i_c_station_code")),
+            fares={p.get("name") or p.get("product_family_id"): float(p["price"])
+                   for p in journey.get("packages") or [] if p.get("price") is not None},
+            seats_left=journey.get("remaining_seats"),
         ))
     return rides
 
