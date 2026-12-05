@@ -1,0 +1,105 @@
+"""Delays of Renfe's long-distance trains (AVE, Avlo, Alvia, Intercity, Media Distancia...),
+gathered every minute from two public Renfe sources, for delay predictions:
+
+- the GTFS-Realtime feed of trip updates (Renfe's open data): delay in seconds and cancellations
+- the live map of trains (tiempo-real.largorecorrido.renfe.com): delay in minutes, train type,
+  origin, destination and next station
+
+Only changes are stored (see Database.record_delays). Ouigo and Iryo don't publish their delays.
+"""
+
+import asyncio
+from datetime import datetime
+from typing import Any, Callable, Dict, List, Optional
+
+import requests
+
+from db import Database, DelayObservation
+
+GTFS_TRIP_UPDATES = "https://gtfsrt.renfe.com/trip_updates_LD.json"
+LIVE_MAP = "https://tiempo-real.largorecorrido.renfe.com/renfe-visor/flotaLD.json"
+EVERY_S = 60
+HEADERS = {"User-Agent": "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 "
+                         "(KHTML, like Gecko) Chrome/131.0 Safari/537.36"}
+
+
+def train_number(value: Any) -> Optional[str]:
+    """Renfe's commercial train number, always with five digits ("299" -> "00299")."""
+    text = str(value or "").strip()
+    return text.zfill(5) if text.isdigit() else None
+
+
+def parse_trip_updates(data: Dict[str, Any]) -> List[DelayObservation]:
+    """GTFS-RT trip ids are the train number, a digit and a date: "0029912026-12-05"."""
+    rows = []
+    for entity in data.get("entity") or []:
+        update = entity.get("tripUpdate") or {}
+        trip = update.get("trip") or {}
+        number = train_number(str(trip.get("tripId", ""))[:5])
+        if number is None:
+            continue
+        stops = update.get("stopTimeUpdate") or []
+        cancelled = trip.get("scheduleRelationship") == "CANCELED"
+        delay = update.get("delay")
+        if delay is None and stops:
+            delay = (stops[-1].get("arrival") or stops[-1].get("departure") or {}).get("delay")
+        rows.append(DelayObservation(
+            train=number, source="gtfs", delay_s=None if delay is None else int(delay),
+            stop=stops[-1].get("stopId") if stops else None, cancelled=cancelled))
+    return rows
+
+
+def parse_live_map(data: Dict[str, Any]) -> List[DelayObservation]:
+    rows = []
+    for train in data.get("trenes") or []:
+        number = train_number(train.get("codComercial"))
+        if number is None:
+            continue
+        try:
+            delay = int(str(train.get("ultRetraso")).strip()) * 60
+        except ValueError:
+            delay = None
+        rows.append(DelayObservation(
+            train=number, source="mapa", delay_s=delay, stop=train.get("codEstSig"),
+            product=train.get("codProduct"), origin=train.get("codOrigen"),
+            destination=train.get("codDestino")))
+    return rows
+
+
+def fetch(url: str, session: Optional[requests.Session] = None) -> Dict[str, Any]:
+    response = (session or requests).get(url, headers=HEADERS, timeout=20)
+    response.raise_for_status()
+    return response.json()
+
+
+class DelayRecorder:
+    """Reads both sources once a minute and stores what changed."""
+
+    def __init__(self, db: Database, fetcher: Callable[[str], Dict[str, Any]] = fetch,
+                 every_s: float = EVERY_S, clock: Callable[[], datetime] = datetime.now):
+        self.db = db
+        self.fetcher = fetcher
+        self.every_s = every_s
+        self.clock = clock
+
+    def check_once(self) -> int:
+        """Returns how many changes were stored. A failing source doesn't stop the other one."""
+        stored = 0
+        for url, parse in ((GTFS_TRIP_UPDATES, parse_trip_updates), (LIVE_MAP, parse_live_map)):
+            try:
+                rows = parse(self.fetcher(url))
+            except Exception as e:  # no internet, Renfe changed the format...: try next minute
+                print(f"[retrasos] No he podido leer {url}: {e!r}")
+                continue
+            stored += self.db.record_delays(rows, self.clock())
+        return stored
+
+    async def run(self) -> None:
+        while True:
+            try:
+                await asyncio.to_thread(self.check_once)
+            except asyncio.CancelledError:
+                raise
+            except Exception as e:
+                print(f"Error inesperado guardando retrasos: {e!r}")
+            await asyncio.sleep(self.every_s)

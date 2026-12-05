@@ -75,10 +75,52 @@ CREATE TABLE IF NOT EXISTS train_states (
     on_sale INTEGER NOT NULL,           -- 0 if the company hadn't opened sales yet
     PRIMARY KEY (train_id, seen_at)
 ) WITHOUT ROWID;
+-- Delays of Renfe's long-distance trains, for delay predictions. One row per train and day
+-- (a train running past midnight keeps its day), plus a row each time its delay changes.
+CREATE TABLE IF NOT EXISTS delay_trains (
+    id INTEGER PRIMARY KEY,
+    day TEXT NOT NULL,                  -- YYYY-MM-DD, when it was first seen running
+    train TEXT NOT NULL,                -- commercial number, five digits
+    product INTEGER,                    -- Renfe's train type code (AVE, Alvia...), if known
+    origin TEXT,                        -- station codes, if known
+    destination TEXT,
+    first_seen TEXT NOT NULL,
+    last_seen TEXT NOT NULL,            -- updated at most every 10 minutes if nothing changes
+    last_delay_s INTEGER,
+    max_delay_s INTEGER,
+    cancelled INTEGER NOT NULL DEFAULT 0,
+    UNIQUE (day, train)
+);
+CREATE INDEX IF NOT EXISTS delay_trains_by_train ON delay_trains(train, last_seen);
+CREATE TABLE IF NOT EXISTS delay_changes (
+    train_id INTEGER NOT NULL REFERENCES delay_trains(id),
+    seen_at TEXT NOT NULL,
+    source TEXT NOT NULL,               -- gtfs (Renfe open data) or mapa (Renfe's live map)
+    delay_s INTEGER,                    -- seconds, negative = early, NULL = unknown
+    stop TEXT,                          -- station it refers to (gtfs) or next station (mapa)
+    PRIMARY KEY (train_id, source, seen_at)
+) WITHOUT ROWID;
 """
 
 # A train seen in a check: (origin code, destination code, departure, operator, train type,
 # price or None, available, on sale)
+@dataclass
+class DelayObservation:
+    """A long-distance train's delay as one source reported it."""
+    train: str
+    source: str
+    delay_s: Optional[int]
+    stop: Optional[str] = None
+    cancelled: bool = False
+    product: Optional[int] = None
+    origin: Optional[str] = None
+    destination: Optional[str] = None
+
+
+# A train seen again within this time is the same run (it may have crossed midnight)
+SAME_RUN_S = 6 * 3600
+DELAY_LAST_SEEN_EVERY_S = 600
+
 TrainObservation = Tuple[str, str, datetime, str, str, Optional[float], bool, bool]
 LAST_SEEN_EVERY_S = 3600
 
@@ -150,6 +192,8 @@ class Database:
         self._lock = threading.Lock()
         # Last state stored per train id: (price, available, on_sale, last_seen written)
         self._train_states: Dict[int, Tuple[Optional[float], bool, bool, datetime]] = {}
+        # Last delay stored per (run id, source): (delay, stop, cancelled, last_seen written)
+        self._delays: Dict[Tuple[int, str], Tuple[Optional[int], Optional[str], bool, datetime]] = {}
 
     def close(self) -> None:
         self._conn.close()
@@ -329,6 +373,94 @@ class Database:
                                        (stamp, train_id))
                     self._train_states[train_id] = (*state, now)
         return added
+
+    def record_delays(self, observations: List[DelayObservation],
+                      now: Optional[datetime] = None) -> int:
+        """Store the delays a source reported. Only changes are written; returns how many."""
+        now = now or datetime.now()
+        stamp = now.isoformat(timespec="seconds")
+        recent = datetime.fromtimestamp(now.timestamp() - SAME_RUN_S).isoformat(timespec="seconds")
+        added = 0
+        # A source may list a train twice (two trip ids for the same number): keep the biggest delay,
+        # otherwise it would look like a change on every check
+        unique: Dict[Tuple[str, str], DelayObservation] = {}
+        for o in observations:
+            current = unique.get((o.train, o.source))
+            if current is None or (o.delay_s or 0) >= (current.delay_s or 0) or current.cancelled:
+                unique[(o.train, o.source)] = o
+        with self._lock, self._conn:
+            for o in unique.values():
+                row = self._conn.execute(
+                    "SELECT id, max_delay_s FROM delay_trains WHERE train = ? AND last_seen >= ? "
+                    "ORDER BY last_seen DESC LIMIT 1", (o.train, recent)).fetchone()
+                if row is None:
+                    run_id = self._conn.execute(
+                        "INSERT INTO delay_trains (day, train, product, origin, destination, "
+                        "first_seen, last_seen) VALUES (?, ?, ?, ?, ?, ?, ?) "
+                        "ON CONFLICT (day, train) DO UPDATE SET last_seen = excluded.last_seen "
+                        "RETURNING id",
+                        (f"{now:%Y-%m-%d}", o.train, o.product, o.origin, o.destination,
+                         stamp, stamp)).fetchone()[0]
+                    max_delay = None
+                else:
+                    run_id, max_delay = row["id"], row["max_delay_s"]
+
+                key = (run_id, o.source)
+                state = (o.delay_s, o.stop, o.cancelled)
+                last = self._delays.get(key)
+                if last is None:
+                    prev = self._conn.execute(
+                        "SELECT delay_s, stop FROM delay_changes WHERE train_id = ? AND source = ?"
+                        " ORDER BY seen_at DESC LIMIT 1", (run_id, o.source)).fetchone()
+                    if prev is not None:
+                        last = (prev["delay_s"], prev["stop"], o.cancelled, now)
+
+                if last is None or last[:3] != state:
+                    self._conn.execute(
+                        "INSERT OR REPLACE INTO delay_changes (train_id, seen_at, source, delay_s,"
+                        " stop) VALUES (?, ?, ?, ?, ?)",
+                        (run_id, stamp, o.source, o.delay_s, o.stop))
+                    if o.delay_s is not None:
+                        max_delay = o.delay_s if max_delay is None else max(max_delay, o.delay_s)
+                    self._conn.execute(
+                        "UPDATE delay_trains SET last_seen = ?, last_delay_s = COALESCE(?, "
+                        "last_delay_s), max_delay_s = ?, cancelled = MAX(cancelled, ?), "
+                        "product = COALESCE(product, ?), origin = COALESCE(origin, ?), "
+                        "destination = COALESCE(destination, ?) WHERE id = ?",
+                        (stamp, o.delay_s, max_delay, int(o.cancelled), o.product, o.origin,
+                         o.destination, run_id))
+                    self._delays[key] = (*state, now)
+                    added += 1
+                elif (now - last[3]).total_seconds() >= DELAY_LAST_SEEN_EVERY_S:
+                    self._conn.execute("UPDATE delay_trains SET last_seen = ? WHERE id = ?",
+                                       (stamp, run_id))
+                    self._delays[key] = (*state, now)
+            # Forget runs nobody reports any more
+            for key in [k for k, v in self._delays.items()
+                        if (now - v[3]).total_seconds() > SAME_RUN_S]:
+                del self._delays[key]
+        return added
+
+    def delays_of(self, train: str) -> List[Dict[str, Any]]:
+        """Every run of a train, newest first, with its delay changes in order."""
+        with self._lock:
+            runs = self._conn.execute(
+                "SELECT * FROM delay_trains WHERE train = ? ORDER BY first_seen DESC",
+                (train,)).fetchall()
+            out = []
+            for r in runs:
+                changes = self._conn.execute(
+                    "SELECT seen_at, source, delay_s, stop FROM delay_changes WHERE train_id = ? "
+                    "ORDER BY seen_at, source", (r["id"],)).fetchall()
+                out.append({**dict(r), "cancelled": bool(r["cancelled"]),
+                            "changes": [dict(c) for c in changes]})
+        return out
+
+    def delay_size(self) -> Dict[str, int]:
+        with self._lock:
+            runs = self._conn.execute("SELECT COUNT(*) FROM delay_trains").fetchone()[0]
+            changes = self._conn.execute("SELECT COUNT(*) FROM delay_changes").fetchone()[0]
+        return {"runs": runs, "changes": changes}
 
     def train_history(self, origin: str, destination: str, day: datetime
                       ) -> List[Dict[str, Any]]:
