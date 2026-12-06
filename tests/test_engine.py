@@ -154,6 +154,51 @@ def test_found_seat_notifies_once_and_finishes(setup):
     assert len(notifier.events) == 1
 
 
+def test_alert_kept_until_bought_tells_each_time_a_seat_frees(setup):
+    db, engine, notifier = setup
+    alert_id = db.create_alert(db.telegram_user(1), search_ctx(until_bought=True))
+    FakeSearch.results = [ride(available=True)]
+    asyncio.run(engine.check_once())
+    assert notifier.events == [("found", alert_id, "ida", [9])]
+    assert db.get_alert(alert_id).status == ACTIVE  # goes on until the user bought it
+
+    asyncio.run(engine.check_once())  # the same seat still there: no second notice
+    assert len(notifier.events) == 1
+
+    FakeSearch.results = [ride(available=False)]  # someone took it
+    asyncio.run(engine.check_once())
+    assert len(notifier.events) == 1 and db.get_alert(alert_id).ctx["departure_seen"] == []
+
+    FakeSearch.results = [ride(available=True)]  # freed again: tell again
+    asyncio.run(engine.check_once())
+    assert notifier.events[-1] == ("found", alert_id, "ida", [9]) and len(notifier.events) == 2
+    assert db.get_alert(alert_id).status == ACTIVE
+
+
+def test_alert_kept_until_bought_tells_about_another_train(setup):
+    db, engine, notifier = setup
+    alert_id = db.create_alert(db.telegram_user(1), search_ctx(
+        until_bought=True, exact_time=False, times=["09:30", "12:00"]))
+    FakeSearch.results = [ride(available=True), ride(hour=12, minute=0, available=False)]
+    asyncio.run(engine.check_once())
+    FakeSearch.results = [ride(available=True), ride(hour=12, minute=0, available=True)]
+    asyncio.run(engine.check_once())
+    assert notifier.events == [("found", alert_id, "ida", [9]), ("found", alert_id, "ida", [9, 12])]
+
+
+def test_alert_kept_until_bought_ends_when_its_trains_left(setup):
+    db, engine, notifier = setup
+    alert_id = db.create_alert(db.telegram_user(1), search_ctx(
+        until_bought=True, exact_time=False, times=["09:30", "12:00"]))
+    FakeSearch.results = [ride(available=False), ride(hour=12, minute=0, available=False)]
+    engine.clock = lambda: DAY.replace(hour=11)  # the 9:30 left, the 12:00 is still to go
+    asyncio.run(engine.check_once())
+    assert db.get_alert(alert_id).status == ACTIVE
+    engine.clock = lambda: DAY.replace(hour=12, minute=1)
+    asyncio.run(engine.check_once())
+    assert db.get_alert(alert_id).status == EXPIRED and notifier.events == []
+
+
 def test_round_trip_waits_for_both_legs(setup):
     db, engine, notifier = setup
     back = DAY + timedelta(days=2, hours=8)

@@ -67,6 +67,33 @@ def query_key(ctx: Dict[str, Any]) -> QueryKey:
             tuple(sorted(ctx.get("operators") or ALL_OPERATORS)))
 
 
+def train_key(train: TrainRideRecord) -> str:
+    """One train of a check, to notice when it gets seats again: company and departure."""
+    return f"{train.operator} {train.departure_time:%Y-%m-%dT%H:%M}"
+
+
+def departure_over(ctx: Dict[str, Any], now: datetime) -> bool:
+    """Whether the last outward train the alert wants has already left."""
+    day = ctx["departure_date"]
+    if ctx.get("times"):
+        h, m = map(int, max(ctx["times"]).split(":"))
+        last = day.replace(hour=h, minute=m)
+    elif ctx.get("exact_time"):
+        last = day
+    else:
+        last = day.replace(hour=23, minute=59)
+    return last < now
+
+
+def return_over(ctx: Dict[str, Any], now: datetime) -> bool:
+    """Whether the return day has gone by (any train that day is wanted)."""
+    return ctx["return_date"].replace(hour=23, minute=59) < now
+
+
+def trip_over(ctx: Dict[str, Any], now: datetime) -> bool:
+    return departure_over(ctx, now) and (not ctx.get("return_date") or return_over(ctx, now))
+
+
 @dataclass
 class AlertStatus:
     """What an alert has done so far, for /estado."""
@@ -190,6 +217,11 @@ class AlertEngine:
         return (now - last).total_seconds() >= every
 
     async def _expire(self, alert: Alert) -> bool:
+        if alert.ctx.get("until_bought") and trip_over(alert.ctx, self.clock()):
+            # Kept until bought, but its trains have left: nothing more to watch
+            print(f"[alerta {alert.id}] Ya han salido sus trenes, fin de la búsqueda")
+            self._finish(alert, EXPIRED)
+            return True
         if alert.expires_at is None or alert.expires_at > datetime.now():
             return False
         self.db.set_status(alert.id, EXPIRED)
@@ -246,8 +278,10 @@ class AlertEngine:
         st.checks += 1
         st.failures = 0
         st.last_check = datetime.now()
+        now = self.clock()
         try:
-            if not ctx.get("departure_done"):
+            if not ctx.get("departure_done") and not (
+                    ctx.get("until_bought") and departure_over(ctx, now)):
                 wanted = TrainRideFilter(origin=ctx["origin"].name,
                                          destination=ctx["destination"].name,
                                          departure_date=ctx["departure_date"],
@@ -257,24 +291,19 @@ class AlertEngine:
                                          times=ctx.get("times"))
                 found = filter_rides(wanted, trains, search)
                 st.last_result = "¡hay plaza!" if found else "sigue completo, sin plazas"
-                if found:
-                    ctx["departure_done"] = True
-                    self.db.update_ctx(alert.id, ctx)
-                    await self._notify(alert, "found", "ida", found, ctx["origin"],
-                                       ctx["destination"], ctx["departure_date"])
+                await self._found(alert, "ida", "departure", found, ctx["origin"],
+                                  ctx["destination"], ctx["departure_date"])
 
-            if ctx.get("return_date") and not ctx.get("return_done"):
+            if ctx.get("return_date") and not ctx.get("return_done") and not (
+                    ctx.get("until_bought") and return_over(ctx, now)):
                 wanted = TrainRideFilter(origin=ctx["destination"].name,
                                          destination=ctx["origin"].name,
                                          departure_date=ctx["return_date"],
                                          max_duration_minutes=ctx.get("max_duration_minutes"),
                                          max_price=ctx.get("max_price"))
                 found = filter_rides(wanted, trains, search)
-                if found:
-                    ctx["return_done"] = True
-                    self.db.update_ctx(alert.id, ctx)
-                    await self._notify(alert, "found", "vuelta", found, ctx["destination"],
-                                       ctx["origin"], ctx["return_date"])
+                await self._found(alert, "vuelta", "return", found, ctx["destination"],
+                                  ctx["origin"], ctx["return_date"])
         except InvalidTrainRideFilter:
             print(f"[alerta {alert.id}] Ningún tren encaja con el filtro, fin de la búsqueda")
             self._finish(alert, FAILED)
@@ -289,6 +318,26 @@ class AlertEngine:
         if ctx.get("departure_done") and (not ctx.get("return_date") or ctx.get("return_done")):
             print(f"[alerta {alert.id}] Encontrados los trenes buscados, fin de la búsqueda")
             self._finish(alert, FOUND)
+
+    async def _found(self, alert: Alert, leg: str, key: str, found: List[TrainRideRecord],
+                     origin: StationRecord, destination: StationRecord, day: datetime) -> None:
+        """Tell the user about the seats of one leg. A normal alert is done with that leg at the
+        first seat. One kept "until bought" goes on watching: it tells again only when a train
+        gets seats it didn't have on the last check (a seat freed again after someone took it)."""
+        ctx = alert.ctx
+        if not ctx.get("until_bought"):
+            if found:
+                ctx[f"{key}_done"] = True
+                self.db.update_ctx(alert.id, ctx)
+                await self._notify(alert, "found", leg, found, origin, destination, day)
+            return
+        seen = set(ctx.get(f"{key}_seen") or [])
+        now_seen = {train_key(t) for t in found}
+        if now_seen != seen:
+            ctx[f"{key}_seen"] = sorted(now_seen)
+            self.db.update_ctx(alert.id, ctx)
+        if now_seen - seen:
+            await self._notify(alert, "found", leg, found, origin, destination, day)
 
     def _finish(self, alert: Alert, status: str) -> None:
         self.db.set_status(alert.id, status)
