@@ -7,7 +7,7 @@ search page for the same trip.
 import json
 from concurrent.futures import Future, ThreadPoolExecutor, TimeoutError as FutureTimeout
 from datetime import datetime
-from typing import Iterable, List, Optional
+from typing import Iterable, List, Optional, Tuple
 from urllib.parse import quote
 
 import ouigo
@@ -21,6 +21,14 @@ from scraper import Scraper
 OUIGO_WAIT_S = 20
 
 ALL_OPERATORS = ("RENFE", "OUIGO")
+
+
+
+def route_operators(origin: StationRecord, destination: StationRecord) -> Tuple[str, ...]:
+    """The companies worth asking for this route: Ouigo only where it has both stations."""
+    return tuple(op for op in ALL_OPERATORS
+                 if op != "OUIGO" or ouigo.serves_route(origin, destination))
+
 
 _ouigo_threads = ThreadPoolExecutor(max_workers=8, thread_name_prefix="ouigo-wait")
 

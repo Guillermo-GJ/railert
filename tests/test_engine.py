@@ -38,11 +38,15 @@ class FakeSearch:
     def __init__(self, origin, destination, departure_date, return_date=None, operators=None):
         self.calls = 0
         self.complete = True
+        self.day = departure_date
+        self.operators = operators
         FakeSearch.created.append(self)
 
     def get_trainrides(self):
         self.calls += 1
         result = FakeSearch.results
+        if callable(result):
+            result = result(self)
         if isinstance(result, BaseException):
             raise result
         return list(result)
@@ -382,9 +386,10 @@ def test_route_watcher_fills_the_history_and_spaces_its_queries(db):
     back = ride(hour=18, origin=ZARAGOZA, destination=MADRID, available=False)
     now = [DAY - timedelta(days=3)]
     FakeSearch.results = [ride(day=DAY), back.model_copy(update={"departure_time": DAY.replace(hour=18)})]
-    watcher = RouteWatcher(db, [(MADRID, ZARAGOZA)], search_factory=FakeSearch, days_ahead=10,
+    watcher = RouteWatcher(db, [(MADRID, ZARAGOZA)], search_factory=FakeSearch, probe_days=7,
                            pause_s=0, clock=lambda: now[0])
-    assert asyncio.run(watcher.check_once()) == 11  # today and the next 10 days
+    # Renfe was seen selling 3 days ahead: today and the 10 days after it
+    assert asyncio.run(watcher.check_once()) == 11
     assert len(db.train_history(MADRID.code, ZARAGOZA.code, DAY)) == 1
     assert len(db.train_history(ZARAGOZA.code, MADRID.code, DAY)) == 1
     now[0] += timedelta(hours=1)
@@ -393,12 +398,82 @@ def test_route_watcher_fills_the_history_and_spaces_its_queries(db):
     assert asyncio.run(watcher.check_once()) == 7  # only the days less than a week away
 
 
-def test_route_watcher_goes_on_after_an_error(db):
+def selling_until(last_day, operator="RENFE"):
+    """Fake results: one train a day, up to the last day this company sells."""
+    def results(search):
+        if search.day.date() > last_day.date() or operator not in search.operators:
+            return []
+        return [ride(day=search.day).model_copy(update={"operator": operator})]
+    return results
+
+
+def test_route_watcher_only_asks_as_far_as_the_company_sells(db):
     FakeSearch.created = []
+    today = DAY.replace(hour=12)
+    FakeSearch.results = selling_until(today + timedelta(days=50))
+    watcher = RouteWatcher(db, [(MADRID, ZARAGOZA)], search_factory=FakeSearch, probe_days=7,
+                           pause_s=0, clock=lambda: today)
+    asyncio.run(watcher.check_once())
+    asked = {s.day.date() for s in FakeSearch.created}
+    assert max(asked) == (today + timedelta(days=57)).date()  # 7 days past the last on sale
+    assert watcher.last_day_on_sale[(MADRID.code, ZARAGOZA.code, "RENFE")] == (
+        today + timedelta(days=50)).date()
+    # Ouigo has nothing here: it's only asked for the first week
+    ouigo_days = {s.day.date() for s in FakeSearch.created if "OUIGO" in s.operators}
+    assert max(ouigo_days) == (today + timedelta(days=6)).date()
+
+
+def test_route_watcher_follows_new_dates_on_sale(db):
+    FakeSearch.created = []
+    now = [DAY.replace(hour=12)]
+    FakeSearch.results = selling_until(now[0] + timedelta(days=20))
+    watcher = RouteWatcher(db, [(MADRID, ZARAGOZA)], search_factory=FakeSearch, probe_days=7,
+                           pause_s=0, clock=lambda: now[0])
+    asyncio.run(watcher.check_once())
+    # Next day the company opens two more months: the watcher follows them on the same pass
+    now[0] += timedelta(days=1)
+    FakeSearch.results = selling_until(now[0] + timedelta(days=80))
+    FakeSearch.created = []
+    asyncio.run(watcher.check_once())
+    assert max(s.day.date() for s in FakeSearch.created) == (now[0] + timedelta(days=87)).date()
+
+
+def test_route_watcher_never_goes_beyond_its_limit(db):
+    FakeSearch.created = []
+    today = DAY.replace(hour=12)
+    FakeSearch.results = selling_until(today + timedelta(days=500))
+    watcher = RouteWatcher(db, [(MADRID, ZARAGOZA)], search_factory=FakeSearch, max_days=30,
+                           pause_s=0, clock=lambda: today)
+    assert asyncio.run(watcher.check_once()) == 31
+
+
+def test_route_watcher_skips_ouigo_where_it_has_no_trains(db):
+    FakeSearch.created = []
+    cadiz = StationRecord(name="CÁDIZ", code="0071,51405,51405")
+    sevilla = StationRecord(name="SEVILLA-SANTA JUSTA", code="0071,51003,51003")
+    FakeSearch.results = []
+    watcher = RouteWatcher(db, [(cadiz, sevilla)], search_factory=FakeSearch, pause_s=0,
+                           clock=lambda: DAY)
+    asyncio.run(watcher.check_once())
+    assert FakeSearch.created and all(s.operators == ("RENFE",) for s in FakeSearch.created)
+
+
+def test_route_watcher_rests_after_failing_in_a_row(db):
+    FakeSearch.created = []
+    now = [DAY]
     FakeSearch.results = requests.ConnectionError()
-    watcher = RouteWatcher(db, [(MADRID, ZARAGOZA)], search_factory=FakeSearch, days_ahead=2,
-                           pause_s=0, clock=lambda: DAY)
+    watcher = RouteWatcher(db, [(MADRID, ZARAGOZA)], search_factory=FakeSearch, probe_days=7,
+                           pause_s=0, clock=lambda: now[0])
     assert asyncio.run(watcher.check_once()) == 3
+    now[0] += timedelta(minutes=10)
+    assert asyncio.run(watcher.check_once()) == 0  # resting
+    # The website is back: the failed days are asked again, and then the rest
+    now[0] += timedelta(minutes=25)
+    FakeSearch.results = []
+    FakeSearch.created = []
+    assert asyncio.run(watcher.check_once()) == 7  # nothing on sale seen: the first week
+    assert sorted(s.day.date() for s in FakeSearch.created) == [
+        (DAY + timedelta(days=d)).date() for d in range(7)]
 
 
 def test_history_keeps_train_numbers_fares_and_reasons(db):

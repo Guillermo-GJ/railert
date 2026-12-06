@@ -18,7 +18,7 @@ import requests
 from db import EXPIRED, FAILED, FOUND, Alert, Database, TrainObservation
 from errors import InvalidDWRToken, InvalidTrainRideFilter
 from models import StationRecord, TrainRideFilter, TrainRideRecord
-from trains import ALL_OPERATORS, TrainSearch, booking_links, filter_rides
+from trains import ALL_OPERATORS, TrainSearch, booking_links, filter_rides, route_operators
 
 CHECK_EVERY_S = 60
 FAILURES_TO_WARN = 10  # consecutive failed checks (~10 minutes) before telling the user
@@ -280,8 +280,17 @@ class AlertEngine:
 # Route watcher: how often each day is asked, by days left (less than N days, every S seconds)
 WATCH_SPACING = ((7, 2 * 3600), (30, 6 * 3600))
 WATCH_FAR_EVERY_S = 24 * 3600
-WATCH_DAYS_AHEAD = 120  # far enough to see when the companies open sales for a new date
+# Each company is asked only up to the last day it sells plus this many days. Those few days are
+# enough to see a new date open for sale, and when they have trains the watcher goes further, so
+# it finds out how far each company sells by itself (Renfe ~2 months, Ouigo 4 or more).
+WATCH_PROBE_DAYS = 7
+WATCH_MAX_DAYS = 365  # never further than this
 WATCH_PAUSE_S = 5  # between two queries: one at a time and slowly, to be gentle with the websites
+# When the website fails several times in a row (Renfe's nightly maintenance) stop for a while
+# instead of spending queries that will fail too. A failed day is tried again later.
+WATCH_FAILURES_TO_REST = 3
+WATCH_REST_S = 30 * 60
+WATCH_RETRY_S = 30 * 60
 
 
 def watch_interval_s(days_left: int) -> int:
@@ -292,61 +301,129 @@ def watch_interval_s(days_left: int) -> int:
 
 
 Route = Tuple[StationRecord, StationRecord]
+WatchKey = Tuple[str, str, str]  # origin code, destination code, operator
 
 
 class RouteWatcher:
     """Watches some routes with no alert behind them, only to fill the train history (prices,
     seats, when sales open) that predictions need. Each query asks for both directions of one day.
-    Near days are asked more often than far ones, one query at a time with a pause in between."""
+    Near days are asked more often than far ones, one query at a time with a pause in between.
+
+    How far to look adapts to each company and route: up to the last day it was seen selling plus
+    WATCH_PROBE_DAYS. So no queries are spent on dates that aren't on sale yet, and when a company
+    opens new dates (or sells further than expected) the watcher follows it on the same pass."""
 
     def __init__(self, db: Database, routes: List[Route],
                  search_factory: Callable[..., Any] = TrainSearch,
-                 days_ahead: int = WATCH_DAYS_AHEAD, pause_s: float = WATCH_PAUSE_S,
+                 max_days: int = WATCH_MAX_DAYS, probe_days: int = WATCH_PROBE_DAYS,
+                 pause_s: float = WATCH_PAUSE_S,
                  clock: Callable[[], datetime] = datetime.now):
         self.db = db
         self.routes = routes
         self.search_factory = search_factory
-        self.days_ahead = days_ahead
+        self.max_days = max_days
+        self.probe_days = probe_days
         self.pause_s = pause_s
         self.clock = clock
-        self._last: Dict[Tuple[str, str, date], datetime] = {}
+        self._last: Dict[Tuple[str, str, str, date], datetime] = {}
+        self.last_day_on_sale: Dict[WatchKey, date] = {}
+        self.resting_until: Optional[datetime] = None
+        self._failures = 0
 
-    def due(self) -> List[Tuple[StationRecord, StationRecord, date]]:
-        """What has to be asked now, nearest days first."""
+    def reach(self, origin: StationRecord, destination: StationRecord, operator: str,
+              today: date) -> date:
+        """The furthest day worth asking this company for on this route."""
+        last = self.last_day_on_sale.get((origin.code, destination.code, operator))
+        start = max(last, today - timedelta(days=1)) if last else today - timedelta(days=1)
+        return min(start + timedelta(days=self.probe_days), today + timedelta(days=self.max_days))
+
+    def due(self) -> List[Tuple[StationRecord, StationRecord, date, Tuple[str, ...]]]:
+        """What has to be asked now, nearest days first, with the companies to ask."""
         now = self.clock()
+        if self.resting_until and now < self.resting_until:
+            return []
         today = now.date()
+        operators = {(o.code, d.code): route_operators(o, d) for o, d in self.routes}
+        reach = {(o.code, d.code, op): self.reach(o, d, op, today)
+                 for o, d in self.routes for op in operators[(o.code, d.code)]}
+        furthest = max(reach.values(), default=today)
         wanted = []
-        for offset in range(self.days_ahead + 1):
+        for offset in range((furthest - today).days + 1):
             day = today + timedelta(days=offset)
             for origin, destination in self.routes:
-                last = self._last.get((origin.code, destination.code, day))
-                if last is None or (now - last).total_seconds() >= watch_interval_s(offset):
-                    wanted.append((origin, destination, day))
+                ask = []
+                for op in operators[(origin.code, destination.code)]:
+                    if day > reach[(origin.code, destination.code, op)]:
+                        continue
+                    last = self._last.get((origin.code, destination.code, op, day))
+                    if last is None or (now - last).total_seconds() >= watch_interval_s(offset):
+                        ask.append(op)
+                if ask:
+                    wanted.append((origin, destination, day, tuple(ask)))
         # Forget days already gone
-        for key in [k for k in self._last if k[2] < today]:
+        for key in [k for k in self._last if k[3] < today]:
             del self._last[key]
         return wanted
 
     async def check_once(self) -> int:
-        """Ask everything that's due. Returns how many queries were made."""
+        """Ask everything that's due. Returns how many queries were made. Asking a day can make
+        further days due (new dates on sale), so it goes on until nothing is left."""
         done = 0
-        for origin, destination, day in self.due():
-            if done:
-                await asyncio.sleep(self.pause_s)
-            when = datetime.combine(day, datetime.min.time())
-            self._last[(origin.code, destination.code, day)] = self.clock()
-            done += 1
-            try:
-                search = self.search_factory(origin, destination, when, when)
-                trains = await asyncio.to_thread(search.get_trainrides)
-                self.db.record_trains(observations(origin, destination, trains,
-                                                   getattr(search, "complete", True)),
-                                      self.clock())
-            except asyncio.CancelledError:
-                raise
-            except Exception as e:  # a day without trains, a website failing...: go on
-                print(f"[vigía] {origin.name} - {destination.name} {day}: {e!r}")
-        return done
+        while True:
+            wanted = self.due()
+            if not wanted:
+                return done
+            for origin, destination, day, operators in wanted:
+                if done:
+                    await asyncio.sleep(self.pause_s)
+                done += 1
+                if not await self._ask(origin, destination, day, operators):
+                    return done  # resting
+                if any(day + timedelta(days=self.probe_days) >= self.reach(
+                        origin, destination, op, self.clock().date()) for op in operators):
+                    break  # it may have moved how far to look: work out what's due again
+
+    async def _ask(self, origin: StationRecord, destination: StationRecord, day: date,
+                   operators: Tuple[str, ...]) -> bool:
+        """One query. Returns False when the watcher has to rest after too many failures."""
+        now = self.clock()
+        for op in operators:
+            self._last[(origin.code, destination.code, op, day)] = now
+        when = datetime.combine(day, datetime.min.time())
+        try:
+            search = self.search_factory(origin, destination, when, when, operators=operators)
+            trains = await asyncio.to_thread(search.get_trainrides)
+        except asyncio.CancelledError:
+            raise
+        except Exception as e:  # a website failing...: try this day again later
+            print(f"[vigía] {origin.name} - {destination.name} {day}: {e!r}")
+            self._retry_later(origin, destination, day, operators, now)
+            self._failures += 1
+            if self._failures >= WATCH_FAILURES_TO_REST:
+                self._failures = 0
+                self.resting_until = now + timedelta(seconds=WATCH_REST_S)
+                print(f"[vigía] Demasiados fallos seguidos: descanso hasta {self.resting_until:%H:%M}")
+                return False
+            return True
+        self._failures = 0
+        complete = getattr(search, "complete", True)
+        self.db.record_trains(observations(origin, destination, trains, complete), now)
+        for op in operators:
+            if op == "OUIGO" and not complete:  # no fresh Ouigo trains: ask it again later
+                self._retry_later(origin, destination, day, (op,), now)
+                continue
+            days = [t.departure_time.date() for t in trains if t.operator == op]
+            key = (origin.code, destination.code, op)
+            if days and max(days) > self.last_day_on_sale.get(key, date.min):
+                self.last_day_on_sale[key] = max(days)
+        return True
+
+    def _retry_later(self, origin: StationRecord, destination: StationRecord, day: date,
+                     operators: Tuple[str, ...], now: datetime) -> None:
+        interval = watch_interval_s((day - now.date()).days)
+        again = now - timedelta(seconds=max(interval - WATCH_RETRY_S, 0))
+        for op in operators:
+            self._last[(origin.code, destination.code, op, day)] = again
 
     async def run(self) -> None:
         while True:
