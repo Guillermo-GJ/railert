@@ -24,7 +24,7 @@ CHECK_EVERY_S = 60
 FAILURES_TO_WARN = 10  # consecutive failed checks (~10 minutes) before telling the user
 MAX_PARALLEL_QUERIES = 4
 # How often a query is repeated, by days left until the trip: (less than N days, every S seconds)
-SPACING = ((2, 0), (30, 5 * 60))  # 0 = on every pass of the engine (once a minute)
+SPACING = ((3, 0), (30, 5 * 60))  # 0 = on every pass of the engine (once a minute)
 FAR_AWAY_EVERY_S = 15 * 60
 
 
@@ -49,8 +49,8 @@ QueryKey = Tuple[str, str, str, Optional[str], Tuple[str, ...]]
 
 
 def check_interval_s(ctx: Dict[str, Any], today: date) -> int:
-    """Seconds between two checks of this alert's query: every minute if the trip is today or
-    tomorrow, every 5 minutes if it's within a month, every 15 minutes beyond that."""
+    """Seconds between two checks of this alert's query: every minute if the trip is today, tomorrow
+    or the day after, every 5 minutes if it's within a month, every 15 minutes beyond that."""
     pending = ctx.get("return_date") if ctx.get("departure_done") else ctx["departure_date"]
     days = ((pending or ctx["departure_date"]).date() - today).days
     for under, every in SPACING:

@@ -283,7 +283,8 @@ def test_check_interval_by_days_left():
     today = DAY.date()
     assert check_interval_s(search_ctx(), today) == 0                              # today
     assert check_interval_s(search_ctx(), today - timedelta(days=1)) == 0          # tomorrow
-    assert check_interval_s(search_ctx(), today - timedelta(days=2)) == 5 * 60
+    assert check_interval_s(search_ctx(), today - timedelta(days=2)) == 0          # day after
+    assert check_interval_s(search_ctx(), today - timedelta(days=3)) == 5 * 60
     assert check_interval_s(search_ctx(), today - timedelta(days=29)) == 5 * 60
     assert check_interval_s(search_ctx(), today - timedelta(days=30)) == 15 * 60
     # Outward train already found: the return day is what counts
