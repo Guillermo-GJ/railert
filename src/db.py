@@ -80,7 +80,7 @@ CREATE TABLE IF NOT EXISTS train_states (
 CREATE TABLE IF NOT EXISTS delay_trains (
     id INTEGER PRIMARY KEY,
     day TEXT NOT NULL,                  -- YYYY-MM-DD, when it was first seen running
-    train TEXT NOT NULL,                -- commercial number, five digits
+    train TEXT NOT NULL,                -- commercial number, five digits (Cercanías: trip id)
     product INTEGER,                    -- Renfe's train type code (AVE, Alvia...), if known
     origin TEXT,                        -- station codes, if known
     destination TEXT,
@@ -142,7 +142,7 @@ CREATE TABLE IF NOT EXISTS renfe_alerts (
 # price or None, available, on sale)
 @dataclass
 class DelayObservation:
-    """A long-distance train's delay as one source reported it."""
+    """A train's delay as one source reported it. For Cercanías, `train` is the trip id."""
     train: str
     source: str
     delay_s: Optional[int]
@@ -151,6 +151,7 @@ class DelayObservation:
     product: Optional[int] = None
     origin: Optional[str] = None
     destination: Optional[str] = None
+    line: Optional[str] = None  # Cercanías line ("C1", "T1"); None for long distance
     # Only from Renfe's live map, kept in memory (not stored): where the train is now
     lat: Optional[float] = None
     lon: Optional[float] = None
@@ -187,6 +188,7 @@ MIGRATIONS = (
     ("train_states", "fares", "TEXT"),           # JSON {fare name: price}
     ("train_states", "seats_left", "INTEGER"),
     ("train_states", "reason", "TEXT"),
+    ("delay_trains", "line", "TEXT"),            # Cercanías line, NULL for long distance
 )
 LAST_SEEN_EVERY_S = 3600
 
@@ -483,11 +485,11 @@ class Database:
                 if row is None:
                     run_id = self._conn.execute(
                         "INSERT INTO delay_trains (day, train, product, origin, destination, "
-                        "first_seen, last_seen) VALUES (?, ?, ?, ?, ?, ?, ?) "
+                        "first_seen, last_seen, line) VALUES (?, ?, ?, ?, ?, ?, ?, ?) "
                         "ON CONFLICT (day, train) DO UPDATE SET last_seen = excluded.last_seen "
                         "RETURNING id",
                         (f"{now:%Y-%m-%d}", o.train, o.product, o.origin, o.destination,
-                         stamp, stamp)).fetchone()[0]
+                         stamp, stamp, o.line)).fetchone()[0]
                     max_delay = None
                 else:
                     run_id, max_delay = row["id"], row["max_delay_s"]
@@ -601,7 +603,35 @@ class Database:
             "fares": json.loads(seen["fares"]) if seen and seen["fares"] else {},
             "seats_left": seen["seats_left"] if seen else None,
             "prices_seen": seen["seen_at"] if seen else None,
+            "price_history": self.price_history(train, day),
         }
+
+    def price_history(self, train: str, day: str) -> List[Dict[str, Any]]:
+        """How a train's price changed, per stretch it was searched for (from, to), the stretch
+        with most changes first. Only changes are stored, so each point lasts until the next one;
+        `until` is the last time the price was seen unchanged."""
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT t.id, t.from_station, t.to_station, t.last_seen, s.seen_at, s.price, "
+                "s.available FROM seen_trains t JOIN train_states s ON s.train_id = t.id "
+                "WHERE (t.train_number = ? OR t.train_number LIKE ? OR t.train_number LIKE ?) "
+                "AND t.departure LIKE ? ORDER BY s.seen_at",
+                (train, f"{train}+%", f"%+{train}", f"{day}T%")).fetchall()
+        stretches: Dict[Tuple[Any, Any], Dict[str, Any]] = {}
+        for r in rows:
+            stretch = stretches.setdefault((r["from_station"], r["to_station"]), {
+                "from": r["from_station"], "to": r["to_station"], "until": r["last_seen"],
+                "points": []})
+            stretch["until"] = max(stretch["until"], r["last_seen"], r["seen_at"])
+            points = stretch["points"]
+            point = {"at": r["seen_at"], "price": r["price"], "available": bool(r["available"])}
+            # Two searches (e.g. "Madrid (todas)" and Atocha) may see the same stretch: keep
+            # only real changes
+            if points and (points[-1]["price"], points[-1]["available"]) == (
+                    point["price"], point["available"]):
+                continue
+            points.append(point)
+        return sorted(stretches.values(), key=lambda s: -len(s["points"]))
 
     def planned_runs(self, day: str) -> List[Dict[str, Any]]:
         with self._lock:

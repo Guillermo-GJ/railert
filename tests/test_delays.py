@@ -6,8 +6,8 @@ import pytest
 
 from db import Database, DelayObservation
 from schedule import ALERTS, TimetableRecorder, parse_alerts, parse_timetable
-from delays import (GTFS_TRIP_UPDATES, LIVE_MAP, DelayRecorder, parse_live_map,
-                    parse_trip_updates, train_number)
+from delays import (CERCANIAS_TRIP_UPDATES, GTFS_TRIP_UPDATES, LIVE_MAP, DelayRecorder,
+                    parse_cercanias, parse_live_map, parse_trip_updates, train_number)
 
 NOW = datetime(2027, 3, 14, 9, 0)
 
@@ -177,3 +177,52 @@ def test_train_on_a_day_joins_timetable_delays_and_prices(db):
     assert info["delay_s"] == 420 and info["cancelled"] is False
     assert info["fares"] == {"Básico": 25.0} and info["available"] is True
     assert db.train_on("00299", "2027-03-15") is None  # not planned that day
+
+
+CERCANIAS = {"entity": [
+    {"tripUpdate": {"trip": {"tripId": "3139D23434T1", "scheduleRelationship": "SCHEDULED"},
+                    "stopTimeUpdate": [{"arrival": {"delay": 120}, "stopId": "51407"}],
+                    "delay": 120}},
+    {"tripUpdate": {"trip": {"tripId": "3139D23207C1", "scheduleRelationship": "CANCELED"}}},
+    {"tripUpdate": {"trip": {"tripId": "1039D23534C5"}, "delay": 60}},  # Madrid: not watched
+    {"tripUpdate": {"trip": {"tripId": "bad"}}},
+]}
+
+
+def test_parse_cercanias_keeps_only_the_watched_networks():
+    rows = parse_cercanias(CERCANIAS, ["31"])
+    assert [(r.train, r.line, r.delay_s, r.stop, r.cancelled) for r in rows] == [
+        ("3139D23434T1", "T1", 120, "51407", False), ("3139D23207C1", "C1", None, None, True)]
+
+
+def test_recorder_reads_cercanias_only_when_asked(db):
+    feeds = {GTFS_TRIP_UPDATES: {}, LIVE_MAP: {}, ALERTS: {}, CERCANIAS_TRIP_UPDATES: CERCANIAS}
+    asked = []
+
+    def fetcher(url):
+        asked.append(url)
+        return feeds[url]
+
+    DelayRecorder(db, fetcher=fetcher, clock=lambda: NOW).check_once()
+    assert CERCANIAS_TRIP_UPDATES not in asked
+    assert DelayRecorder(db, fetcher=fetcher, clock=lambda: NOW, networks=["31"]).check_once() == 2
+    row = db._conn.execute("SELECT line, day FROM delay_trains WHERE train = '3139D23434T1'").fetchone()
+    assert tuple(row) == ("T1", "2027-03-14")
+
+
+def test_price_history_per_stretch(db):
+    from db import TrainObservation
+    seen = TrainObservation("A", "B", datetime(2027, 3, 20, 9, 30), "RENFE", "AVE", 30.0, True,
+                            True, ("02135",), "51405", "60000", {}, None, None)
+    db.record_trains([seen], NOW)
+    db.record_trains([seen._replace(price=45.0)], NOW + timedelta(days=1))
+    db.record_trains([seen._replace(price=45.0, available=False)], NOW + timedelta(days=2))
+    short = seen._replace(destination="C", to_station="51003", price=12.0)
+    db.record_trains([short], NOW)
+    [main, other] = db.price_history("02135", "2027-03-20")
+    assert (main["from"], main["to"]) == ("51405", "60000")
+    assert [(p["price"], p["available"]) for p in main["points"]] == [
+        (30.0, True), (45.0, True), (45.0, False)]
+    assert main["until"] >= main["points"][-1]["at"]
+    assert other["to"] == "51003" and len(other["points"]) == 1
+    assert db.price_history("99999", "2027-03-20") == []

@@ -5,13 +5,17 @@ gathered every minute from two public Renfe sources, for delay predictions:
 - the live map of trains (tiempo-real.largorecorrido.renfe.com): delay in minutes, train type,
   origin, destination and next station
 - Renfe's service alerts (works, incidents), stored with schedule.parse_alerts
+- optionally, the GTFS-Realtime feed of Cercanías (commuter trains), only for some networks
+  (núcleos: 30 Sevilla, 31 Cádiz, 32 Málaga...). Their trip id is the run itself
+  ("3139D23434T1": network, service, train number, line), so it's stored whole as the train.
 
 Only changes are stored (see Database.record_delays). Ouigo and Iryo don't publish their delays.
 """
 
 import asyncio
+import re
 from datetime import datetime
-from typing import Any, Callable, Dict, List, Optional
+from typing import Any, Callable, Dict, Iterable, List, Optional
 
 import requests
 
@@ -19,6 +23,7 @@ from db import Database, DelayObservation
 from schedule import ALERTS, parse_alerts
 
 GTFS_TRIP_UPDATES = "https://gtfsrt.renfe.com/trip_updates_LD.json"
+CERCANIAS_TRIP_UPDATES = "https://gtfsrt.renfe.com/trip_updates.json"
 LIVE_MAP = "https://tiempo-real.largorecorrido.renfe.com/renfe-visor/flotaLD.json"
 EVERY_S = 60
 HEADERS = {"User-Agent": "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 "
@@ -51,6 +56,31 @@ def parse_trip_updates(data: Dict[str, Any]) -> List[DelayObservation]:
     return rows
 
 
+CERCANIAS_TRIP = re.compile(r"^(\d{2})\w{3}(\d{5})([A-Z]\w*)$")
+
+
+def parse_cercanias(data: Dict[str, Any], networks: Iterable[str]) -> List[DelayObservation]:
+    """Cercanías trip updates of the given networks. Trip ids look like "3139D23434T1"."""
+    networks = set(networks)
+    rows = []
+    for entity in data.get("entity") or []:
+        update = entity.get("tripUpdate") or {}
+        trip = update.get("trip") or {}
+        trip_id = str(trip.get("tripId", "")).strip()
+        match = CERCANIAS_TRIP.match(trip_id)
+        if match is None or match.group(1) not in networks:
+            continue
+        stops = update.get("stopTimeUpdate") or []
+        delay = update.get("delay")
+        if delay is None and stops:
+            delay = (stops[-1].get("arrival") or stops[-1].get("departure") or {}).get("delay")
+        rows.append(DelayObservation(
+            train=trip_id, source="cercanias", delay_s=None if delay is None else int(delay),
+            stop=stops[-1].get("stopId") if stops else None,
+            cancelled=trip.get("scheduleRelationship") == "CANCELED", line=match.group(3)))
+    return rows
+
+
 def parse_live_map(data: Dict[str, Any]) -> List[DelayObservation]:
     rows = []
     for train in data.get("trenes") or []:
@@ -80,11 +110,14 @@ def fetch(url: str, session: Optional[requests.Session] = None) -> Dict[str, Any
 
 
 class DelayRecorder:
-    """Reads both sources once a minute and stores what changed."""
+    """Reads both sources once a minute and stores what changed. With `networks`, also the
+    Cercanías of those networks."""
 
     def __init__(self, db: Database, fetcher: Callable[[str], Dict[str, Any]] = fetch,
-                 every_s: float = EVERY_S, clock: Callable[[], datetime] = datetime.now):
+                 every_s: float = EVERY_S, clock: Callable[[], datetime] = datetime.now,
+                 networks: Iterable[str] = ()):
         self.db = db
+        self.networks = tuple(networks)
         self.fetcher = fetcher
         self.every_s = every_s
         self.clock = clock
@@ -108,6 +141,12 @@ class DelayRecorder:
                 self.live_at = self.clock()
             else:
                 self.cancelled = {o.train for o in rows if o.cancelled}
+        if self.networks:
+            try:
+                rows = parse_cercanias(self.fetcher(CERCANIAS_TRIP_UPDATES), self.networks)
+                stored += self.db.record_delays(rows, self.clock())
+            except Exception as e:
+                print(f"[retrasos] No he podido leer {CERCANIAS_TRIP_UPDATES}: {e!r}")
         try:  # Renfe's service alerts, in the same minute
             self.db.record_renfe_alerts(parse_alerts(self.fetcher(ALERTS)), self.clock())
         except Exception as e:
