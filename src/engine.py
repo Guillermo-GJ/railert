@@ -366,22 +366,21 @@ class RouteWatcher:
         return wanted
 
     async def check_once(self) -> int:
-        """Ask everything that's due. Returns how many queries were made. Asking a day can make
-        further days due (new dates on sale), so it goes on until nothing is left."""
+        """Ask everything that's due, always the nearest day first. Returns how many queries were
+        made. What's due is worked out again after each query: asking a day can open further days
+        (new dates on sale), and with many routes a long round of far days must not keep the near
+        ones (asked every 2 hours) waiting."""
         done = 0
         while True:
             wanted = self.due()
             if not wanted:
                 return done
-            for origin, destination, day, operators in wanted:
-                if done:
-                    await asyncio.sleep(self.pause_s)
-                done += 1
-                if not await self._ask(origin, destination, day, operators):
-                    return done  # resting
-                if any(day + timedelta(days=self.probe_days) >= self.reach(
-                        origin, destination, op, self.clock().date()) for op in operators):
-                    break  # it may have moved how far to look: work out what's due again
+            origin, destination, day, operators = wanted[0]
+            if done:
+                await asyncio.sleep(self.pause_s)
+            done += 1
+            if not await self._ask(origin, destination, day, operators):
+                return done  # resting
 
     async def _ask(self, origin: StationRecord, destination: StationRecord, day: date,
                    operators: Tuple[str, ...]) -> bool:

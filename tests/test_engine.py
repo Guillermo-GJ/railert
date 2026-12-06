@@ -519,3 +519,23 @@ def test_train_number_at_a_time_comes_from_the_history(db):
     db.record_trains([seen], DAY - timedelta(days=1))
     assert db.train_number_at("A", "B", DAY) == "05064"
     assert db.train_number_at("A", "B", DAY + timedelta(hours=1)) is None
+
+
+def test_route_watcher_asks_near_days_first_even_in_the_middle_of_far_ones(db):
+    FakeSearch.created = []
+    now = [DAY.replace(hour=12)]
+    FakeSearch.results = selling_until(now[0] + timedelta(days=50))
+    watcher = RouteWatcher(db, [(MADRID, ZARAGOZA)], search_factory=FakeSearch, probe_days=7,
+                           pause_s=0, clock=lambda: now[0])
+
+    # Time goes by while far days are asked: after two hours today is due again, and it goes
+    # before the far days still waiting
+    def slow(search):
+        now[0] += timedelta(minutes=4)
+        return selling_until(DAY.replace(hour=12) + timedelta(days=50))(search)
+    FakeSearch.results = slow
+    asyncio.run(watcher.check_once())
+    asked = [s.day.date() for s in FakeSearch.created]
+    first_far = asked.index((DAY + timedelta(days=40)).date())
+    today_again = [i for i, d in enumerate(asked) if d == DAY.date()][1]
+    assert today_again < first_far
