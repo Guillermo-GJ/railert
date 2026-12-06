@@ -11,7 +11,7 @@ implements one.
 import asyncio
 from dataclasses import dataclass, field
 from datetime import date, datetime, timedelta
-from typing import Any, Callable, Dict, List, Optional, Protocol, Tuple
+from typing import Any, Callable, Dict, Iterable, List, Optional, Protocol, Tuple
 
 import requests
 
@@ -291,6 +291,10 @@ WATCH_PAUSE_S = 5  # between two queries: one at a time and slowly, to be gentle
 WATCH_FAILURES_TO_REST = 3
 WATCH_REST_S = 30 * 60
 WATCH_RETRY_S = 30 * 60
+# Busy routes, where full trains often get seats back, are asked more often in the last days:
+# with the usual 2 hours most freed seats would be bought again before we see them
+WATCH_FAST_DAYS = 3
+WATCH_FAST_EVERY_S = 30 * 60
 
 
 def watch_interval_s(days_left: int) -> int:
@@ -317,9 +321,12 @@ class RouteWatcher:
                  search_factory: Callable[..., Any] = TrainSearch,
                  max_days: int = WATCH_MAX_DAYS, probe_days: int = WATCH_PROBE_DAYS,
                  pause_s: float = WATCH_PAUSE_S,
-                 clock: Callable[[], datetime] = datetime.now):
+                 clock: Callable[[], datetime] = datetime.now,
+                 fast_routes: Iterable[Route] = ()):
         self.db = db
         self.routes = routes
+        # Asked every WATCH_FAST_EVERY_S in their first WATCH_FAST_DAYS days (either direction)
+        self.fast = {frozenset((o.code, d.code)) for o, d in fast_routes}
         self.search_factory = search_factory
         self.max_days = max_days
         self.probe_days = probe_days
@@ -330,9 +337,15 @@ class RouteWatcher:
         self.resting_until: Optional[datetime] = None
         self._failures = 0
 
+    def interval(self, origin: StationRecord, destination: StationRecord, days_left: int) -> int:
+        if days_left < WATCH_FAST_DAYS and frozenset((origin.code, destination.code)) in self.fast:
+            return WATCH_FAST_EVERY_S
+        return watch_interval_s(days_left)
+
     def reach(self, origin: StationRecord, destination: StationRecord, operator: str,
               today: date) -> date:
         """The furthest day worth asking this company for on this route."""
+        # (see interval() for how often each day is asked)
         last = self.last_day_on_sale.get((origin.code, destination.code, operator))
         start = max(last, today - timedelta(days=1)) if last else today - timedelta(days=1)
         return min(start + timedelta(days=self.probe_days), today + timedelta(days=self.max_days))
@@ -356,7 +369,8 @@ class RouteWatcher:
                     if day > reach[(origin.code, destination.code, op)]:
                         continue
                     last = self._last.get((origin.code, destination.code, op, day))
-                    if last is None or (now - last).total_seconds() >= watch_interval_s(offset):
+                    if last is None or (now - last).total_seconds() >= self.interval(
+                            origin, destination, offset):
                         ask.append(op)
                 if ask:
                     wanted.append((origin, destination, day, tuple(ask)))
@@ -419,7 +433,7 @@ class RouteWatcher:
 
     def _retry_later(self, origin: StationRecord, destination: StationRecord, day: date,
                      operators: Tuple[str, ...], now: datetime) -> None:
-        interval = watch_interval_s((day - now.date()).days)
+        interval = self.interval(origin, destination, (day - now.date()).days)
         again = now - timedelta(seconds=max(interval - WATCH_RETRY_S, 0))
         for op in operators:
             self._last[(origin.code, destination.code, op, day)] = again

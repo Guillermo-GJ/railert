@@ -539,3 +539,18 @@ def test_route_watcher_asks_near_days_first_even_in_the_middle_of_far_ones(db):
     first_far = asked.index((DAY + timedelta(days=40)).date())
     today_again = [i for i, d in enumerate(asked) if d == DAY.date()][1]
     assert today_again < first_far
+
+
+def test_fast_routes_are_asked_every_half_hour_in_their_last_days(db):
+    FakeSearch.created = []
+    sevilla = StationRecord(name="SEVILLA-SANTA JUSTA", code="0071,51003,51003")
+    now = [DAY.replace(hour=12)]
+    FakeSearch.results = []
+    watcher = RouteWatcher(db, [(MADRID, ZARAGOZA), (MADRID, sevilla)], search_factory=FakeSearch,
+                           pause_s=0, clock=lambda: now[0], fast_routes=[(sevilla, MADRID)])
+    asyncio.run(watcher.check_once())
+    now[0] += timedelta(minutes=31)
+    FakeSearch.created = []
+    asyncio.run(watcher.check_once())
+    # Only the fast route (given in the other direction), and only its first 3 days
+    assert sorted((s.day.date() - DAY.date()).days for s in FakeSearch.created) == [0, 1, 2]
