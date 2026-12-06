@@ -112,6 +112,29 @@ def test_is_train_not_available_only_handicapped():
     }
     assert not Scraper._is_train_available(train)
 
+def test_is_train_not_available_when_every_fare_is_wheelchair_only():
+    # Seen on a real regional train: the train says soloPlazaH false, but its only fare
+    # is wheelchair-only and those spaces are gone too; Renfe's website shows it as full
+    train = {
+        "completo": False,
+        "razonNoDisponible": "8",
+        "tarifaMinima": "16,65",
+        "soloPlazaH": False,
+        "plazaHDisponible": False,
+        "tarifasDisponibles": [{"titulo": "Adulto ida", "soloPlazasH": True, "plazaH": False}],
+    }
+    assert not Scraper._is_train_available(train)
+
+def test_is_train_available_when_some_fare_is_for_everyone():
+    train = {
+        "completo": False,
+        "razonNoDisponible": "8",
+        "tarifaMinima": "16,65",
+        "soloPlazaH": False,
+        "tarifasDisponibles": [{"titulo": "Adulto ida", "soloPlazasH": False, "plazaH": True}],
+    }
+    assert Scraper._is_train_available(train)
+
 def test_get_transfer_stations_direct():
     train = {
         "tipoTrenDos": None,

@@ -136,14 +136,20 @@ class Scraper:
 
         :param train: Trains dictionary
         :type train: Dict[str, Any]
+        A train whose every fare is "soloPlazasH" only has wheelchair spaces left, so for
+        anyone else it's full. Renfe doesn't always mirror that in the train's own "soloPlazaH"
+        flag (it can be false while the only fare is wheelchair-only and even those are gone).
+
         :return: Whether the train is available or not
         :rtype: bool
         """
+        fares = train.get("tarifasDisponibles") or []
         return (
             not train["completo"]
             and train["razonNoDisponible"] in ["", "8"]
             and train["tarifaMinima"] is not None
             and not train["soloPlazaH"]
+            and (not fares or any(not fare.get("soloPlazasH") for fare in fares))
         )
 
     @staticmethod
