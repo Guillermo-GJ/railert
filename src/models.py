@@ -96,6 +96,9 @@ class TrainRideFilter(BaseModel):
     # When True, only the train leaving exactly at departure_date's hour and minute is watched
     exact_time: bool = False
 
+    # When given, only the trains leaving at these times ("HH:MM") are watched
+    times: Optional[List[str]] = None
+
     def filter_rides(self, rides: List[TrainRideRecord]) -> List[TrainRideRecord]:
         """Filter a list of TrainRideRecord based on user preferences."""
         filtered_rides = []
@@ -107,7 +110,10 @@ class TrainRideFilter(BaseModel):
                 continue
             if ride.departure_time < self.departure_date:
                 continue
-            if self.exact_time and (ride.departure_time.hour, ride.departure_time.minute) != (
+            if self.times:
+                if f"{ride.departure_time:%H:%M}" not in self.times:
+                    continue
+            elif self.exact_time and (ride.departure_time.hour, ride.departure_time.minute) != (
                 self.departure_date.hour, self.departure_date.minute):
                 continue
             if self.max_duration_minutes and ride.duration > self.max_duration_minutes:

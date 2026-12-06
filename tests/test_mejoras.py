@@ -115,6 +115,22 @@ def test_exact_time_without_that_train_raises():
         _filter(exact=True).filter_rides([_ride(10, 0, True)])
 
 
+def _several(times):
+    return TrainRideFilter(origin="MADRID (TODAS)", destination="ZARAGOZA-DELICIAS",
+                           departure_date=datetime(2030, 3, 14, 9, 30), times=times)
+
+
+def test_chosen_times_watch_only_those_trains():
+    rides = [_ride(9, 30, False), _ride(12, 0, True), _ride(15, 0, True)]
+    found = _several(["09:30", "15:00"]).filter_rides(rides)
+    assert [r.departure_time.hour for r in found] == [15]
+
+
+def test_chosen_times_all_full_is_not_an_error():
+    rides = [_ride(9, 30, False), _ride(12, 0, True), _ride(15, 0, False)]
+    assert _several(["09:30", "15:00"]).filter_rides(rides) == []
+
+
 def test_from_time_returns_later_free_trains():
     rides = [_ride(9, 30, False), _ride(12, 0, True)]
     found = _filter(exact=False).filter_rides(rides)

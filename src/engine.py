@@ -253,7 +253,8 @@ class AlertEngine:
                                          departure_date=ctx["departure_date"],
                                          max_duration_minutes=ctx.get("max_duration_minutes"),
                                          max_price=ctx.get("max_price"),
-                                         exact_time=ctx.get("exact_time", False))
+                                         exact_time=ctx.get("exact_time", False),
+                                         times=ctx.get("times"))
                 found = filter_rides(wanted, trains, search)
                 st.last_result = "¡hay plaza!" if found else "sigue completo, sin plazas"
                 if found:
