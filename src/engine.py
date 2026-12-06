@@ -109,6 +109,11 @@ class AlertEngine:
         self.clock = clock
         self._wake = asyncio.Event()
         self._limit = asyncio.Semaphore(MAX_PARALLEL_QUERIES)
+        # For the route watcher: when each leg (origin, destination, day, company) was last read
+        # by an alert, when the websites last failed, and whether a round of checks is running
+        self.legs_asked: Dict[Tuple[str, str, date, str], datetime] = {}
+        self.failures: List[datetime] = []
+        self.busy = False
 
     def wake(self) -> None:
         """Check now (e.g. a new alert was created) instead of waiting for the next minute."""
@@ -144,8 +149,35 @@ class AlertEngine:
             del self.status[alert_id]
 
         now = self.clock()
+        for leg in [k for k in self.legs_asked if k[2] < now.date()]:
+            del self.legs_asked[leg]
         due = {key: group for key, group in groups.items() if self._due(key, group, now)}
-        await asyncio.gather(*(self._check_group(key, group) for key, group in due.items()))
+        self.busy = bool(due)
+        try:
+            await asyncio.gather(*(self._check_group(key, group) for key, group in due.items()))
+        finally:
+            self.busy = False
+
+    def failing_recently(self, now: datetime, window_s: int = 600, count: int = 3) -> bool:
+        """Whether the websites failed `count` times in the last `window_s` seconds."""
+        self.failures = [t for t in self.failures if (now - t).total_seconds() < window_s]
+        return len(self.failures) >= count
+
+    def leg_asked(self, origin: str, destination: str, day: date, operator: str
+                  ) -> Optional[datetime]:
+        return self.legs_asked.get((origin, destination, day, operator))
+
+    def _note_legs(self, ctx: Dict[str, Any], search: Any, when: datetime) -> None:
+        operators = ctx.get("operators") or ALL_OPERATORS
+        complete = getattr(search, "complete", True)
+        legs = [(ctx["origin"].code, ctx["destination"].code, ctx["departure_date"].date())]
+        if ctx.get("return_date"):
+            legs.append((ctx["destination"].code, ctx["origin"].code, ctx["return_date"].date()))
+        for origin, destination, day in legs:
+            for op in operators:
+                if op == "OUIGO" and not complete:
+                    continue
+                self.legs_asked[(origin, destination, day, op)] = when
 
     def _due(self, key: QueryKey, group: List[Alert], now: datetime) -> bool:
         last = self._last_checked.get(key)
@@ -177,9 +209,11 @@ class AlertEngine:
                 # The companies are queried with blocking code: run it outside the event loop
                 trains = await asyncio.to_thread(search.get_trainrides)
                 self._last_checked[key] = self.clock()
+                self._note_legs(ctx, search, self._last_checked[key])
             except (requests.RequestException, AssertionError) as e:
                 # No internet or a website failing for a moment: try again next minute
                 print(f"Error consultando los trenes ({e!r}), lo reintento en el siguiente minuto")
+                self.failures.append(self.clock())
                 for alert in group:
                     st = self.status.setdefault(alert.id, AlertStatus())
                     st.failures += 1
@@ -322,8 +356,11 @@ class RouteWatcher:
                  max_days: int = WATCH_MAX_DAYS, probe_days: int = WATCH_PROBE_DAYS,
                  pause_s: float = WATCH_PAUSE_S,
                  clock: Callable[[], datetime] = datetime.now,
-                 fast_routes: Iterable[Route] = ()):
+                 fast_routes: Iterable[Route] = (), alerts: Optional["AlertEngine"] = None):
         self.db = db
+        # The alert engine goes first: what it already reads isn't asked again, the watcher waits
+        # while it's checking and rests when the websites fail it
+        self.alerts = alerts
         self.routes = routes
         # Asked every WATCH_FAST_EVERY_S in their first WATCH_FAST_DAYS days (either direction)
         self.fast = {frozenset((o.code, d.code)) for o, d in fast_routes}
@@ -336,6 +373,11 @@ class RouteWatcher:
         self.last_day_on_sale: Dict[WatchKey, date] = {}
         self.resting_until: Optional[datetime] = None
         self._failures = 0
+        # Go on where it was before a restart
+        try:
+            self._last, self.last_day_on_sale = db.load_watch_state(clock().date())
+        except Exception as e:
+            print(f"[vigía] No he podido leer lo que ya había preguntado: {e!r}")
 
     def interval(self, origin: StationRecord, destination: StationRecord, days_left: int) -> int:
         if days_left < WATCH_FAST_DAYS and frozenset((origin.code, destination.code)) in self.fast:
@@ -368,7 +410,7 @@ class RouteWatcher:
                 for op in operators[(origin.code, destination.code)]:
                     if day > reach[(origin.code, destination.code, op)]:
                         continue
-                    last = self._last.get((origin.code, destination.code, op, day))
+                    last = self._last_asked(origin, destination, op, day)
                     if last is None or (now - last).total_seconds() >= self.interval(
                             origin, destination, offset):
                         ask.append(op)
@@ -378,6 +420,25 @@ class RouteWatcher:
         for key in [k for k in self._last if k[3] < today]:
             del self._last[key]
         return wanted
+
+    def _last_asked(self, origin: StationRecord, destination: StationRecord, operator: str,
+                    day: date) -> Optional[datetime]:
+        """When this day was last read, by the watcher or by alerts (both directions needed)."""
+        last = self._last.get((origin.code, destination.code, operator, day))
+        if self.alerts is not None:
+            out = self.alerts.leg_asked(origin.code, destination.code, day, operator)
+            back = self.alerts.leg_asked(destination.code, origin.code, day, operator)
+            if out and back:
+                last = max(last, min(out, back)) if last else min(out, back)
+        return last
+
+    def _alerts_first(self) -> bool:
+        """False when the watcher must stop: the websites are failing the alerts."""
+        if self.alerts is not None and self.alerts.failing_recently(self.clock()):
+            self.resting_until = self.clock() + timedelta(seconds=WATCH_REST_S)
+            print(f"[vigía] Las alertas tienen fallos: descanso hasta {self.resting_until:%H:%M}")
+            return False
+        return True
 
     async def check_once(self) -> int:
         """Ask everything that's due, always the nearest day first. Returns how many queries were
@@ -392,6 +453,10 @@ class RouteWatcher:
             origin, destination, day, operators = wanted[0]
             if done:
                 await asyncio.sleep(self.pause_s)
+            while self.alerts is not None and self.alerts.busy:  # alerts go first
+                await asyncio.sleep(1)
+            if not self._alerts_first():
+                return done
             done += 1
             if not await self._ask(origin, destination, day, operators):
                 return done  # resting
@@ -402,6 +467,7 @@ class RouteWatcher:
         now = self.clock()
         for op in operators:
             self._last[(origin.code, destination.code, op, day)] = now
+        self._save(origin, destination, day, operators)
         when = datetime.combine(day, datetime.min.time())
         try:
             search = self.search_factory(origin, destination, when, when, operators=operators)
@@ -429,6 +495,10 @@ class RouteWatcher:
             key = (origin.code, destination.code, op)
             if days and max(days) > self.last_day_on_sale.get(key, date.min):
                 self.last_day_on_sale[key] = max(days)
+                try:
+                    self.db.save_watch_reach(*key, max(days))
+                except Exception as e:
+                    print(f"[vigía] No he podido guardar hasta dónde se vende: {e!r}")
         return True
 
     def _retry_later(self, origin: StationRecord, destination: StationRecord, day: date,
@@ -437,6 +507,16 @@ class RouteWatcher:
         again = now - timedelta(seconds=max(interval - WATCH_RETRY_S, 0))
         for op in operators:
             self._last[(origin.code, destination.code, op, day)] = again
+        self._save(origin, destination, day, operators)
+
+    def _save(self, origin: StationRecord, destination: StationRecord, day: date,
+              operators: Tuple[str, ...]) -> None:
+        try:
+            self.db.save_watch_asked([
+                (origin.code, destination.code, op, day,
+                 self._last[(origin.code, destination.code, op, day)]) for op in operators])
+        except Exception as e:  # the watcher goes on; at worst a restart asks it again
+            print(f"[vigía] No he podido guardar lo preguntado: {e!r}")
 
     async def run(self) -> None:
         while True:

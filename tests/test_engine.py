@@ -554,3 +554,78 @@ def test_fast_routes_are_asked_every_half_hour_in_their_last_days(db):
     asyncio.run(watcher.check_once())
     # Only the fast route (given in the other direction), and only its first 3 days
     assert sorted((s.day.date() - DAY.date()).days for s in FakeSearch.created) == [0, 1, 2]
+
+
+def test_route_watcher_goes_on_where_it_was_after_a_restart(db):
+    FakeSearch.created = []
+    today = DAY.replace(hour=12)
+    FakeSearch.results = selling_until(today + timedelta(days=20))
+    first = RouteWatcher(db, [(MADRID, ZARAGOZA)], search_factory=FakeSearch, pause_s=0,
+                         clock=lambda: today)
+    asked = asyncio.run(first.check_once())
+    assert asked > 20
+    # A new watcher (the server restarted ten minutes later) has nothing to ask yet...
+    later = today + timedelta(minutes=10)
+    again = RouteWatcher(db, [(MADRID, ZARAGOZA)], search_factory=FakeSearch, pause_s=0,
+                         clock=lambda: later)
+    assert asyncio.run(again.check_once()) == 0
+    # ...and still knows how far Renfe sells
+    assert again.last_day_on_sale[(MADRID.code, ZARAGOZA.code, "RENFE")] == (
+        today + timedelta(days=20)).date()
+
+
+class FakeAlerts:
+    def __init__(self):
+        self.legs, self.busy, self.failing = {}, False, False
+
+    def leg_asked(self, origin, destination, day, operator):
+        return self.legs.get((origin, destination, day, operator))
+
+    def failing_recently(self, now):
+        return self.failing
+
+
+def test_route_watcher_skips_days_the_alerts_already_read(db):
+    FakeSearch.created = []
+    today = DAY.replace(hour=12)
+    alerts = FakeAlerts()
+    for op in ("RENFE", "OUIGO"):
+        alerts.legs[(MADRID.code, ZARAGOZA.code, today.date(), op)] = today
+        alerts.legs[(ZARAGOZA.code, MADRID.code, today.date(), op)] = today
+        # Only one direction of tomorrow: the watcher still needs the other one
+        alerts.legs[(MADRID.code, ZARAGOZA.code, (today + timedelta(days=1)).date(), op)] = today
+    FakeSearch.results = []
+    watcher = RouteWatcher(db, [(MADRID, ZARAGOZA)], search_factory=FakeSearch, pause_s=0,
+                           clock=lambda: today, alerts=alerts)
+    asyncio.run(watcher.check_once())
+    asked = {s.day.date() for s in FakeSearch.created}
+    assert today.date() not in asked and (today + timedelta(days=1)).date() in asked
+
+
+def test_route_watcher_rests_when_the_alerts_are_failing(db):
+    FakeSearch.created = []
+    alerts = FakeAlerts()
+    alerts.failing = True
+    watcher = RouteWatcher(db, [(MADRID, ZARAGOZA)], search_factory=FakeSearch, pause_s=0,
+                           clock=lambda: DAY, alerts=alerts)
+    assert asyncio.run(watcher.check_once()) == 0
+    assert watcher.resting_until is not None and not FakeSearch.created
+
+
+def test_alert_engine_tells_which_legs_it_read_and_when_it_failed(setup):
+    db, engine, _ = setup
+    user = db.telegram_user(1)
+    db.create_alert(user, search_ctx(return_date=DAY + timedelta(days=2), operators=["RENFE"],
+                                     exact_time=False))
+    asyncio.run(engine.check_once())
+    now = DAY - timedelta(days=1)
+    assert engine.leg_asked(MADRID.code, ZARAGOZA.code, DAY.date(), "RENFE") == now
+    assert engine.leg_asked(ZARAGOZA.code, MADRID.code, (DAY + timedelta(days=2)).date(), "RENFE") == now
+    assert engine.leg_asked(MADRID.code, ZARAGOZA.code, DAY.date(), "OUIGO") is None
+    assert not engine.busy and not engine.failing_recently(now)
+    db.create_alert(user, search_ctx(departure_date=DAY + timedelta(days=1)))
+    FakeSearch.results = requests.ConnectionError()
+    for _ in range(3):
+        engine._last_checked.clear()
+        asyncio.run(engine.check_once())
+    assert engine.failing_recently(now)

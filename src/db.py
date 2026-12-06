@@ -10,7 +10,7 @@ import os
 import sqlite3
 import threading
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import date, datetime
 from typing import Any, Dict, List, NamedTuple, Optional, Tuple
 
 from pydantic import BaseModel
@@ -136,6 +136,22 @@ CREATE TABLE IF NOT EXISTS renfe_alerts (
     first_seen TEXT NOT NULL,
     last_seen TEXT NOT NULL             -- updated at most every 10 minutes
 );
+-- The route watcher's memory, so a restart goes on where it was instead of asking everything again
+CREATE TABLE IF NOT EXISTS watch_asked (
+    origin TEXT NOT NULL,               -- station codes, as the route is configured
+    destination TEXT NOT NULL,
+    operator TEXT NOT NULL,
+    day TEXT NOT NULL,                  -- YYYY-MM-DD asked for
+    asked_at TEXT NOT NULL,             -- when (a failed day gets an earlier time: asked again soon)
+    PRIMARY KEY (origin, destination, operator, day)
+) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS watch_reach (
+    origin TEXT NOT NULL,
+    destination TEXT NOT NULL,
+    operator TEXT NOT NULL,
+    last_day TEXT NOT NULL,             -- furthest day this company was seen selling on this route
+    PRIMARY KEY (origin, destination, operator)
+) WITHOUT ROWID;
 """
 
 # A train seen in a check: (origin code, destination code, departure, operator, train type,
@@ -639,6 +655,36 @@ class Database:
                 "SELECT r.day, t.* FROM timetable_runs r JOIN timetable_trips t USING (trip_id) "
                 "WHERE r.day = ? ORDER BY t.departure", (day,)).fetchall()
         return [dict(r) for r in rows]
+
+    # ---------- The route watcher's memory ----------
+
+    def save_watch_asked(self, rows: List[Tuple[str, str, str, date, datetime]]) -> None:
+        with self._lock, self._conn:
+            self._conn.executemany(
+                "INSERT OR REPLACE INTO watch_asked (origin, destination, operator, day, asked_at)"
+                " VALUES (?, ?, ?, ?, ?)",
+                [(o, d, op, day.isoformat(), at.isoformat(timespec="seconds"))
+                 for o, d, op, day, at in rows])
+
+    def save_watch_reach(self, origin: str, destination: str, operator: str, last_day: date) -> None:
+        with self._lock, self._conn:
+            self._conn.execute(
+                "INSERT OR REPLACE INTO watch_reach (origin, destination, operator, last_day) "
+                "VALUES (?, ?, ?, ?)", (origin, destination, operator, last_day.isoformat()))
+
+    def load_watch_state(self, today: date) -> Tuple[Dict[Tuple[str, str, str, date], datetime],
+                                                     Dict[Tuple[str, str, str], date]]:
+        """What the watcher asked (from today on) and how far each company sells. Days already
+        gone are deleted."""
+        with self._lock, self._conn:
+            self._conn.execute("DELETE FROM watch_asked WHERE day < ?", (today.isoformat(),))
+            asked = self._conn.execute(
+                "SELECT origin, destination, operator, day, asked_at FROM watch_asked").fetchall()
+            reach = self._conn.execute(
+                "SELECT origin, destination, operator, last_day FROM watch_reach").fetchall()
+        return ({(r[0], r[1], r[2], date.fromisoformat(r[3])): datetime.fromisoformat(r[4])
+                 for r in asked},
+                {(r[0], r[1], r[2]): date.fromisoformat(r[3]) for r in reach})
 
     def record_renfe_alerts(self, alerts: List[Dict[str, Any]],
                             now: Optional[datetime] = None) -> int:
