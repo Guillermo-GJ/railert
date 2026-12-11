@@ -20,6 +20,9 @@ SYSTEM_ID_URL = f"{DWR_ENDPOINT}__System.generateId.dwr"
 UPDATE_SESSION_URL = f"{DWR_ENDPOINT}buyEnlacesManager.actualizaObjetosSesion.dwr"
 TRAIN_LIST_URL = f"{DWR_ENDPOINT}trainEnlacesManager.getTrainsList.dwr"
 
+# (connect, read) seconds. Without it a connection Renfe stops answering hangs forever.
+TIMEOUT_S = (10, 30)
+
 
 class Scraper:
     """Scraper class that encapsulates the whole logic of obtaining the Renfe train rides from their
@@ -209,16 +212,16 @@ class Scraper:
             "Connection": "keep-alive",
         }
 
-        r = self.api.post(SEARCH_URL, data=data, allow_redirects=True)
+        r = self.api.post(SEARCH_URL, data=data, allow_redirects=True, timeout=TIMEOUT_S)
         assert r.ok
 
     def _do_get_dwr_token(self) -> None:
         """Encapsulate the API calls that must be done to obtain the DWR token"""
         payload = self._create_generate_id_payload()
-        self.api.post(SYSTEM_ID_URL, data=payload)
+        self.api.post(SYSTEM_ID_URL, data=payload, timeout=TIMEOUT_S)
 
         payload = self._create_generate_id_payload()
-        r = self.api.post(SYSTEM_ID_URL, data=payload)
+        r = self.api.post(SYSTEM_ID_URL, data=payload, timeout=TIMEOUT_S)
         assert r.ok
 
         self.dwr_token = extract_dwr_token(r.text)
@@ -228,13 +231,13 @@ class Scraper:
     def _do_update_session_objects(self) -> None:
         """Encapsulate the API calls that must be done to update the DWR session objects"""
         payload = self._create_update_session_objects_payload()
-        r = self.api.post(UPDATE_SESSION_URL, data=payload)
+        r = self.api.post(UPDATE_SESSION_URL, data=payload, timeout=TIMEOUT_S)
         assert r.ok
 
     def _do_get_train_list(self) -> Dict[str, Any]:
         """Encapsulate the API calls that must be done to get and parse the trains list"""
         payload = self._create_get_train_list_payload()
-        r = self.api.post(TRAIN_LIST_URL, data=payload)
+        r = self.api.post(TRAIN_LIST_URL, data=payload, timeout=TIMEOUT_S)
         assert r.ok
         return extract_train_list(r.text)
 
