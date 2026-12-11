@@ -438,7 +438,7 @@ class Database:
                     (o.origin, o.destination, departure_text, o.operator, o.train_type, stamp,
                      stamp))
                 row = self._conn.execute(
-                    "SELECT id, train_number, from_station, to_station FROM seen_trains WHERE "
+                    "SELECT id, train_number, from_station, to_station, last_seen FROM seen_trains WHERE "
                     "origin = ? AND destination = ? AND departure = ? AND operator = ? AND "
                     "train_type = ?",
                     (o.origin, o.destination, departure_text, o.operator, o.train_type)
@@ -461,7 +461,10 @@ class Database:
                         (train_id,)).fetchone()
                     if prev is not None:
                         last = (prev["price"], bool(prev["available"]), bool(prev["on_sale"]),
-                                prev["fares"], prev["seats_left"], prev["reason"], now)
+                                prev["fares"], prev["seats_left"], prev["reason"],
+                                # when last_seen was written, not now: otherwise after a restart an
+                                # unchanged train never gets its last_seen moved forward again
+                                datetime.fromisoformat(row["last_seen"]))
 
                 if last is None or last[:6] != state:
                     self._conn.execute(

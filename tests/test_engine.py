@@ -398,6 +398,20 @@ def test_history_survives_a_restart(tmp_path):
     again.close()
 
 
+def test_last_seen_keeps_moving_after_a_restart(tmp_path):
+    path = str(tmp_path / "h.sqlite3")
+    seen = [("A", "B", DAY, "RENFE", "AVE", 25.0, True, True)]
+    first = Database(path)
+    first.record_trains(seen, DAY - timedelta(days=2))
+    first.close()
+    again = Database(path)  # nothing cached: the unchanged train must still be marked as seen
+    later = DAY - timedelta(days=1)
+    again.record_trains(seen, later)
+    [(last_seen,)] = again._conn.execute("SELECT last_seen FROM seen_trains").fetchall()
+    again.close()
+    assert last_seen == later.isoformat(timespec="seconds")
+
+
 def test_engine_records_both_legs_and_skips_stale_ouigo(setup):
     db, engine, _ = setup
     back = DAY + timedelta(days=2)
